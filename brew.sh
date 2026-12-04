@@ -107,21 +107,12 @@ regular_packages=(
 
 cask_packages=(
   "alcove"
-  "antinote"
   "aqua-voice"
   "azookey"
   "charmstone"
   "chatgpt"
-  "claude-switcher"
-  "clop"
-  "cursor"
-  "dockdoor"
-  "fluidvoice"
-  "markdown-preview"
   "font-hack-nerd-font"
   "font-symbols-only-nerd-font"
-  "ghostty"
-  "hex"
   "hoppscotch"
   "karabiner-elements"
   "keycastr"
@@ -131,10 +122,7 @@ cask_packages=(
   "rustdesk"
   "screen-studio"
   "signal"
-  "tinycast"
-  "visual-studio-code"
   "vorssaint"
-  "zed"
 )
 
 echo "Installing regular packages..."

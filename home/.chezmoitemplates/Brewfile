@@ -120,38 +120,20 @@ brew "tmux"
 brew "zoxide"
 # Utility to add Dynamic Island-like features to the notch area
 cask "alcove"
-# Temporary notes with calculations and extensible features
-cask "antinote"
 # Speech-to-text system
 cask "aqua-voice"
 # App launcher and switcher
 cask "charmstone"
-# Switch between Claude Code accounts and configurations
-cask "claude-switcher"
-# Clipboard optimizer
-cask "clop"
-# AI code editor
-cask "cursor"
-# Voice dictation utility
-cask "fluidvoice"
-# Hex editor
-cask "hex"
 # Keyboard customiser
 cask "karabiner-elements"
 # Apple firmware and installer utility
 cask "macpacker"
-# Markdown previewer with bundled Quick Look extension
-cask "markdown-preview"
 # Window snapping tool
 cask "rectangle-pro"
 # Open-source remote desktop application
 cask "rustdesk"
 # Screen recorder and editor
 cask "screen-studio"
-# Screen recorder
-cask "tinycast"
-# Code editor
-cask "visual-studio-code"
 # Security inspection utility
 cask "vorssaint"
 go "cmd/go"
