@@ -23,13 +23,13 @@ docker run -d --network=host -p 51433:8080 \
 idiomatic_version_file_enable_tools = ["node", "python"]
 
 [tools]
-bun = "1.4.4"
-node = "26.13.1"
-python = "3.15.2"
-uv = "0.13.8"
-go = "1.27.4"
-deno = "2.9.8"
-java = "27.0.1.0.3"
-"npm:agent-browser" = "0.43.0"
-"npm:@antfu/ni" = "30.6.0"
-"npm:typescript" = "7.0.2"
+bun = "latest"
+node = "26"
+python = "latest"
+uv = "latest"
+go = "latest"
+deno = "latest"
+java = "27"
+"npm:agent-browser" = "latest"
+"npm:@antfu/ni" = "latest"
+"npm:typescript" = "latest"
