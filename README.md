@@ -24,8 +24,8 @@ mkcert local CA.
 
 `.gitconfig`, Jujutsu identity, and Homebrew packages are managed by
 [chezmoi](https://www.chezmoi.io); source state lives in [`home/`](home/) (see
-`.chezmoiroot`). Per-machine role, name, email, signing key, and GitHub username
-are prompted once at init and remain in the local chezmoi data file:
+`.chezmoiroot`). Per-machine role, name, email, and GitHub username are
+prompted once at init and remain in the local chezmoi data file:
 
 ```sh
 chezmoi init --source ~/dotfiles
@@ -34,6 +34,54 @@ chezmoi apply
 
 Day-to-day: edit files under `home/`, then `chezmoi apply`. Tokens and other
 machine-local overrides stay in `~/.gitconfig.local` (never committed).
+
+### Commit signing
+
+`install.sh` preserves an existing configured signing key before chezmoi
+replaces `.gitconfig`. `post-setup.sh` leaves any configured key alone. If no
+key is configured, it asks in an interactive terminal before creating a
+dedicated SSH signing key at `~/.ssh/id_ed25519_git_signing`. It configures
+`user.signingkey`, `gpg.format = ssh`, and automatic commit and tag signing in
+`~/.gitconfig.local`, then prints **only the public key**. Add that key to
+GitHub under **SSH and GPG keys → New SSH key → Signing Key**. The helper does
+not upload or register it. SSH key generation also asks for a passphrase.
+
+Declining or running without a terminal creates nothing. Run
+`bin/dotfiles-git-signing setup` later to retry. An existing key pair at the
+dedicated path is reused only after confirmation, which also supports retries
+after a Git config write fails. Private keys stay under `~/.ssh` and must never
+be copied into or staged from this repository.
+
+Git config sets local defaults; it cannot guarantee that every commit is
+signed. Repository or worktree config, command-line `-c` options, and
+environment overrides can change the effective settings. Signing can also
+fail if the private key or signing program is unavailable. GitHub verification
+requires registering the **public signing key** with the relevant account and
+meeting GitHub's identity requirements. Local SSH signature verification also
+needs a trusted `gpg.ssh.allowedSignersFile`; this setup does not create one.
+Check the effective values with
+`git config --show-origin --get user.signingkey` and
+`git config --show-origin --get gpg.format` in the repository you use. See
+[Git config precedence](https://git-scm.com/docs/git-config#FILES) and
+[GitHub's SSH signature guide](https://docs.github.com/en/authentication/managing-commit-signature-verification/about-commit-signature-verification).
+
+### Browsify
+
+`post-setup.sh` checks for Browsify by bundle ID `to.yumi.Browsify`. If it is
+missing, an interactive run opens its [App Store listing](https://apps.apple.com/app/browsify/id6754360715?mt=12)
+(ID `6754360715`) for manual installation. This setup does not add an App
+Store CLI or attempt an unattended App Store purchase. Install it in the App
+Store, then re-run `post-setup.sh`.
+Browsify requires macOS 14 or later.
+
+When installed, the setup uses Apple's
+[`NSWorkspace` default-app API](https://developer.apple.com/documentation/appkit/nsworkspace/setdefaultapplication%28at%3Atoopenurlswithscheme%3Acompletion%3A%29)
+to request Browsify for HTTP and HTTPS. macOS may ask for approval; the script
+checks the resulting handlers and reports a denial or timeout. Noninteractive
+runs only report what to do. If the app is not registered yet, open it once and
+re-run `post-setup.sh`. You can also choose Browsify in **System Settings →
+Desktop & Dock → Default web browser**. This configures URL handling; Browsify's
+own browser-routing choices still need to be set in the app.
 
 ## Managed configuration
 
@@ -59,7 +107,9 @@ boundary and the pre-push check.
 Manual follow-ups after install:
 
 - Add any token-bearing Git overrides to `~/.gitconfig.local`
-- Import your GPG private key
+- Add the printed public SSH signing key to GitHub, or import your existing GPG
+  private key if you already use GPG signing
+- Install Browsify from the App Store if prompted, then re-run `post-setup.sh`
 - `gh auth login --hostname github.com --git-protocol https`
 - `atuin login`
 - Configure RustDesk identity, trust, and peers privately

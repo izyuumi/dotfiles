@@ -1,12 +1,11 @@
 # Managed by chezmoi (dotfiles/home/dot_gitconfig.tmpl). Machine-local
 # secrets and overrides live in ~/.gitconfig.local, which is never committed.
-[include]
-	path = ~/.gitconfig.local
-
 [user]
 	name = {{ .name }}
 	email = {{ .email }}
-	signingkey = {{ .signingkey }}
+{{- with index . "signingkey" }}
+	signingkey = {{ . }}
+{{- end }}
 
 [commit]
 	gpgsign = true
@@ -35,3 +34,7 @@
 
 [credential]
 	helper = osxkeychain
+
+# Keep machine-local settings last so they can override managed defaults.
+[include]
+	path = ~/.gitconfig.local

@@ -24,7 +24,9 @@ Adopt [chezmoi](https://www.chezmoi.io), incrementally by file cohort:
   the transition. `chezmoi init --source ~/dotfiles` on each machine.
 - Machine identity is prompted once per machine at init
   (`home/.chezmoi.toml.tmpl`): `role` (work/personal), git `name`, `email`,
-  `signingkey`, and `github_user`. The `role` value is reserved for package
+  and `github_user`. Signing keys are now managed locally by
+  `bin/dotfiles-git-signing`; the template still reads legacy `signingkey`
+  data when present. The `role` value is reserved for package
   sections as additional fleet machines migrate.
 - The Brewfile (`home/.chezmoitemplates/Brewfile`) is a **snapshot of a
   real machine**, not an aspirational list. brew.sh's accumulated list

@@ -57,6 +57,9 @@ setup_chezmoi() {
     return 1
   fi
 
+  # Save an effective signing key from an older managed .gitconfig before
+  # chezmoi replaces that file. The key itself stays in local Git config.
+  "$current/bin/dotfiles-git-signing" preserve || return
   chezmoi init --source "$current" && chezmoi apply
 }
 

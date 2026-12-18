@@ -4,6 +4,7 @@
 .sync.stderr.log
 .zcompdump*
 .gitconfig.local
+id_ed25519_git_signing
 *.pyc
 __pycache__/
 .config/atuin/atuin-receipt.json

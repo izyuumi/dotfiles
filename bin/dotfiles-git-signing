@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+local_config="$HOME/.gitconfig.local"
+ssh_dir="$HOME/.ssh"
+key_path="$ssh_dir/id_ed25519_git_signing"
+pending_dir=''
+
+cleanup_pending_key() {
+  if [ -n "$pending_dir" ]; then
+    rm -rf "$pending_dir"
+  fi
+}
+trap cleanup_pending_key EXIT
+
+warn() { printf '  ! %s\n' "$*" >&2; }
+ok() { printf '  ok: %s\n' "$*"; }
+
+# A temporary copy makes multi-key updates all-or-nothing for the local file.
+# Never follow a symlink here: local settings and key material must stay local.
+write_local_config() {
+  local temp_config setting value
+  if [ -L "$local_config" ] || { [ -e "$local_config" ] && [ ! -f "$local_config" ]; }; then
+    warn "$local_config is not a regular file; leaving it untouched"
+    return 1
+  fi
+
+  temp_config=$(mktemp "$HOME/.gitconfig.local.XXXXXXXX") || return 1
+  if [ -f "$local_config" ]; then
+    if ! cp "$local_config" "$temp_config"; then
+      rm -f "$temp_config"
+      return 1
+    fi
+  fi
+  chmod 600 "$temp_config"
+
+  while [ "$#" -gt 0 ]; do
+    setting=$1
+    value=$2
+    shift 2
+    if ! git config --file "$temp_config" --replace-all "$setting" "$value"; then
+      rm -f "$temp_config"
+      return 1
+    fi
+  done
+
+  if ! mv -f "$temp_config" "$local_config"; then
+    rm -f "$temp_config"
+    return 1
+  fi
+}
+
+# Git uses the last value from its global files and includes. Capture that
+# effective value before an older chezmoi template is replaced on upgrade.
+preserve() {
+  local key status local_key
+  if key=$(git config --global --includes --get user.signingkey); then
+    :
+  else
+    status=$?
+    if [ "$status" -eq 1 ]; then
+      return 0
+    fi
+    warn "Could not read global Git config; signing key was not migrated"
+    return "$status"
+  fi
+  [ -n "$key" ] || return 0
+
+  if [ -f "$local_config" ] && local_key=$(git config --file "$local_config" --get user.signingkey); then
+    [ "$local_key" = "$key" ] && return 0
+  fi
+  write_local_config user.signingkey "$key"
+  ok "Preserved existing Git signing key in ~/.gitconfig.local"
+}
+
+configured_key() {
+  local key status
+  if key=$(git config --global --includes --get user.signingkey); then
+    [ -n "$key" ]
+    return
+  else
+    status=$?
+  fi
+  [ "$status" -eq 1 ] && return 1
+  warn "Could not read global Git config"
+  return "$status"
+}
+
+confirm() {
+  local answer
+  if ! tty -s; then
+    warn "No signing key configured. Run bin/dotfiles-git-signing setup in a terminal to create one."
+    return 1
+  fi
+  printf '%s' "$1 [y/N] "
+  IFS= read -r answer || return 1
+  case "$answer" in
+    y | Y | yes | YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+setup() {
+  local temp_dir status inside_worktree
+  if configured_key; then
+    ok "Existing Git signing key is configured"
+    return 0
+  else
+    status=$?
+    [ "$status" -eq 1 ] || return "$status"
+  fi
+
+  if [ -L "$ssh_dir" ] || { [ -e "$ssh_dir" ] && [ ! -d "$ssh_dir" ]; }; then
+    warn "$ssh_dir is not a real directory; refusing to place a private key there"
+    return 1
+  fi
+  inside_worktree=$(git -C "$HOME" rev-parse --is-inside-work-tree 2>/dev/null || :)
+  if [ "$inside_worktree" = true ]; then
+    warn "$HOME is inside a Git worktree; refusing to place a private key there"
+    return 1
+  fi
+  if [ -e "$key_path" ] || [ -L "$key_path" ] || [ -e "$key_path.pub" ] || [ -L "$key_path.pub" ]; then
+    if [ ! -f "$key_path" ] || [ -L "$key_path" ] || [ ! -f "$key_path.pub" ] || [ -L "$key_path.pub" ]; then
+      warn "Incomplete or unsafe signing key pair at $key_path; leaving it untouched"
+      return 1
+    fi
+    confirm "Use the existing SSH key pair at $key_path for commit signing?" || return 0
+  else
+    confirm "Create a machine-local SSH key for commit signing?" || return 0
+    mkdir -p "$ssh_dir"
+    chmod 700 "$ssh_dir"
+    temp_dir=$(mktemp -d "$ssh_dir/.git-signing.XXXXXXXX") || return 1
+    pending_dir=$temp_dir
+    if ! ssh-keygen -q -t ed25519 -f "$temp_dir/key" -C 'git signing'; then
+      rm -rf "$temp_dir"
+      warn "SSH key generation failed; Git config was not changed"
+      return 1
+    fi
+    if [ ! -f "$temp_dir/key" ] || [ ! -f "$temp_dir/key.pub" ]; then
+      rm -rf "$temp_dir"
+      warn "SSH key generation did not produce a complete key pair"
+      return 1
+    fi
+    chmod 600 "$temp_dir/key"
+    chmod 644 "$temp_dir/key.pub"
+    if ! ln "$temp_dir/key" "$key_path"; then
+      rm -rf "$temp_dir"
+      warn "Could not install private signing key"
+      return 1
+    fi
+    if ! ln "$temp_dir/key.pub" "$key_path.pub"; then
+      rm -f "$key_path"
+      rm -rf "$temp_dir"
+      warn "Could not install public signing key"
+      return 1
+    fi
+    rm -rf "$temp_dir"
+    pending_dir=''
+  fi
+
+  if ! write_local_config user.signingkey "$key_path" gpg.format ssh commit.gpgsign true tag.gpgsign true; then
+    warn "Could not configure Git; the key pair remains at $key_path for a retry"
+    return 1
+  fi
+  if [ "$(git config --global --includes --get user.signingkey 2>/dev/null || :)" != "$key_path" ] ||
+     [ "$(git config --global --includes --get gpg.format 2>/dev/null || :)" != ssh ] ||
+     [ "$(git config --global --includes --get commit.gpgsign 2>/dev/null || :)" != true ] ||
+     [ "$(git config --global --includes --get tag.gpgsign 2>/dev/null || :)" != true ]; then
+    warn "$local_config is not effective; apply the managed ~/.gitconfig and retry"
+    return 1
+  fi
+  ok "SSH commit signing configured in ~/.gitconfig.local"
+  printf 'Add this PUBLIC key to GitHub as a signing key:\n'
+  cat "$key_path.pub"
+}
+
+case "${1:-}" in
+  preserve) preserve ;;
+  setup) setup ;;
+  *) printf 'Usage: %s {preserve|setup}\n' "$0" >&2; exit 2 ;;
+esac

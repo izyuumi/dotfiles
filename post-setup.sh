@@ -155,6 +155,8 @@ setup_git_tools() {
   else
     warn "Run: gh auth login --hostname github.com --git-protocol https"
   fi
+
+  "$current/bin/dotfiles-git-signing" setup
 }
 
 setup_tmux_plugins() {
@@ -268,6 +270,11 @@ setup_app_configs() {
   ok "App preferences checked"
 }
 
+setup_browsify() {
+  log "Checking Browsify default browser"
+  "$current/macos/browsify-setup.sh"
+}
+
 setup_neovim() {
   local packer_dir
 
@@ -333,7 +340,6 @@ print_manual_steps() {
     chmod 600 "$HOME/.gitconfig.local"
   fi
 
-  warn "Import your GPG private key if this Mac cannot sign commits yet"
   warn "Configure RustDesk identity and remote-access credentials privately"
   warn "Install Rex manually: https://www.superlogical.com/rex/docs/installation"
   warn "Install TinkerTool manually: https://www.bresink.com/osx/0TinkerTool/download.php"
@@ -355,6 +361,7 @@ setup_gpg
 install_mise_tools
 setup_codex_config
 setup_app_configs
+setup_browsify
 setup_neovim
 setup_atuin
 setup_mkcert
