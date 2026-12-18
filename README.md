@@ -103,3 +103,19 @@ Upstream provenance for older vendored skills is recorded in
 [`.agents/SOURCES.md`](.agents/SOURCES.md). New skills installed with GitHub CLI
 carry update metadata in their `SKILL.md` frontmatter and remain reviewable in
 Git like any other dotfile change.
+
+## Finder sidebar
+
+`macos/defaults.sh` invokes the native `macos/finder-sidebar.applescript`
+to set selected Finder Settings > Sidebar checkboxes. It requires an English
+macOS UI and Accessibility and Automation access for the terminal running
+setup. If it fails, setup continues; some checkboxes may already have changed.
+Verify the pane manually. UI controls can differ between macOS versions.
+
+The script leaves account-specific favorites, the mixed Hard disks control,
+and ordering alone. After signing in, arrange Favorites as Home, Proton Drive,
+iCloud Drive, Applications, Downloads; arrange Locations as Macintosh HD,
+AirDrop, Network, Trash. Set missing items manually in Finder.
+
+`osascript macos/finder-sidebar.applescript --check-open` opens the pane and
+checks only the scripted checkboxes without changing them.

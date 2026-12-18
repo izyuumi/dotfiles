@@ -107,3 +107,10 @@ defaults write com.apple.dock wvous-tr-modifier -int 0
 echo "Restarting Finder and Dock..."
 killall Finder >/dev/null 2>&1 || true
 killall Dock >/dev/null 2>&1 || true
+# Finder sidebar automation is partial and requires Accessibility and an English UI.
+sidebar_script="$(cd "$(dirname "$0")" && pwd)/finder-sidebar.applescript"
+echo "Applying Finder sidebar checkboxes..."
+if ! /usr/bin/osascript "$sidebar_script"; then
+  echo "Finder sidebar automation failed or incomplete; check Accessibility and configure Finder Settings manually." >&2
+fi
+echo "Set Home, iCloud Drive, Proton Drive, Macintosh HD and sidebar order manually."
