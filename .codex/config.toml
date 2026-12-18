@@ -13,6 +13,8 @@ service_tier = "fast"
 multi_agent = true
 remote_connections = true
 js_repl = false
+plugins = false
+remote_plugin = false
 
 [agents]
 max_threads = 16

@@ -56,20 +56,13 @@
     "padding": 0
   },
   "enabledPlugins": {
-    "caveman@caveman": true,
-    "typesafe@typesafe-ai": true
+    "caveman@caveman": true
   },
   "extraKnownMarketplaces": {
     "caveman": {
       "source": {
         "source": "github",
         "repo": "JuliusBrussee/caveman"
-      }
-    },
-    "typesafe-ai": {
-      "source": {
-        "source": "github",
-        "repo": "typesafe-ai/skills"
       }
     }
   },
