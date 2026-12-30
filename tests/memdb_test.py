@@ -592,6 +592,15 @@ class Refusals(Case):
             self.assertIn((2, "token"), memdb.prohibited("note\nx" + mark + "pass" + mark + "word:\n" + "ab12" * 3))
             self.assertTrue(memdb.prohibited("1丁目 x" + mark + "100-" + mark + "0000" + mark + "x"))
 
+    def test_split_address_between_joined_words(self):
+        with self.loaded() as memdb:
+            for street, code in (("Str|eet", "90000"), ("Street", "900|00"), ("Str|eet", "9|00|00")):
+                text = "fine\nword|123 Sample %s, Exampleton, CA %s|word" % (street, code)
+                for mark in ("\u200b", "\u2060", "\ufeff"):
+                    with self.subTest(text=text, mark=hex(ord(mark))):
+                        self.assertIn((2, "address"), memdb.prohibited(text.replace("|", mark)))
+            self.assertEqual(memdb.prohibited("see\u200b2027 plan\u200b12-25 for v\u200b3"), [])
+
     def test_non_ascii_joiners_are_fast(self):
         with self.loaded() as memdb:
             start = time.process_time()
@@ -1660,8 +1669,7 @@ class Queue(Case):
         self.conflicts(7)
         out = self.run_("queue", "list").splitlines()
         self.assertEqual(len(out), 5)
-        self.assertIn("up0", out[0])
-        self.assertIn("down0", out[0])
+        self.assertEqual(out[0], "item 1 (conflict): memory 1 \u2014 up0 / memory 2 \u2014 down0")
         self.assertNotIn("stays", self.out)
         self.assertIn("5 of 7", self.err)
         self.assertEqual(len(self.run_("queue", "list", "--limit", 2).splitlines()), 2)
@@ -1693,6 +1701,48 @@ class Queue(Case):
         self.run_("queue", "settle", 1, "--keep-both", "--reason", " ", code=1)
         self.run_("queue", "settle", 9, "--keep-both", "--reason", "r", code=1)
         self.assertEqual(self.item()[0], "open")
+
+    def test_memory_id_is_not_an_item(self):
+        self.conflicts(1)
+        self.write("Knowledge/Entities/h.md", page("disputed", title="Held"))
+        self.run_("migrate")
+        self.assertIn("item 2 (held): memory 3 \u2014 Held\n", self.run_("queue", "list"))
+        dump = self.dump()
+        self.run_("queue", "settle", 3, "--confirm", "--reason", "private words", "--actor", "nightly", code=1)
+        self.assertEqual(self.err, "memdb: 3 is a memory ID, not a queue item. Open item for memory 3: item 2."
+                                   " Run: memdb queue settle 2 --reason ... --confirm --actor nightly\n")
+        self.run_("queue", "settle", 3, "--confirm", "--reason", "r", code=1)
+        self.assertTrue(self.err.endswith("--reason ... --confirm\n"), self.err)
+        self.assertEqual(self.dump(), dump)
+        self.run_("queue", "settle", 2, "--owner", "--reason", "r")
+        self.run_("queue", "settle", 3, "--confirm", "--reason", "r", "--actor", "nightly", code=1)
+        self.assertIn("no open item 3", self.err)
+        self.run_("queue", "settle", 3, "--confirm", "--reason", "r", code=1)
+        self.assertIn("item 2.", self.err)
+        self.run_("queue", "settle", 2, "--confirm", "--reason", "r")
+        self.run_("queue", "settle", 3, "--confirm", "--reason", "r", code=1)
+        self.assertIn("no open item 3", self.err)
+
+    def test_memory_id_in_several_items(self):
+        for value in ("up", "down", "left"):
+            self.add("Item %s stays %s." % ("A" * 12, value), value)
+        self.run_("dedup")
+        self.assertEqual(self.sql("SELECT id, a, b FROM queue"), [(1, 1, 2), (2, 1, 3), (3, 2, 3)])
+        self.run_("queue", "settle", 1, "--keep-both", "--reason", "r")
+        self.run_("queue", "settle", 1, "--supersede", 1, "--by", 3, "--reason", "r", code=1)
+        self.assertIn("Open item for memory 1: item 2. Run: memdb queue settle 2 --reason ... --supersede 1 --by 3\n",
+                      self.err)
+        self.sql("UPDATE queue SET state = 'open', decided = '' WHERE id = 1")
+        self.sql("UPDATE queue SET id = 9 WHERE id = 1")
+        self.run_("queue", "settle", 1, "--keep-both", "--reason", "r", code=1)
+        self.assertIn("Open items for memory 1: item 2, item 9. Run: memdb queue settle ITEM --reason ... --keep-both\n",
+                      self.err)
+
+    def test_missing_reason_shows_an_example(self):
+        self.run_("queue", "settle", 86, "--confirm", "--actor", "nightly", code=2)
+        self.assertIn('Example: memdb queue settle ITEM --confirm --reason "one line why" --actor nightly', self.err)
+        self.run_("add", "--kind", "fact", code=2)
+        self.assertNotIn("Example", self.err)
 
     def test_held_records(self):
         for name in "ab":
