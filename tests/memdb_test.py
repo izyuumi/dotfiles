@@ -583,6 +583,28 @@ class Refusals(Case):
             with self.subTest(value=value):
                 self.add(value)
 
+    def test_followup_boundaries(self):
+        token = SECRETS["token"][0]
+        with self.loaded() as memdb:
+            for mark in "İı":
+                with self.subTest(mark=mark):
+                    self.assertTrue(memdb.prohibited(mark + token))
+            for mark in "+-.":
+                with self.subTest(mark=mark):
+                    self.assertTrue(memdb.prohibited("demo" + mark + "://" + "user:pass" + "@example.test"))
+            with self.subTest(case="format"):
+                self.assertTrue(memdb.prohibited("word\u200b" + token[:3] + "\u2060" + token[3:]))
+            with self.subTest(case="letters"):
+                self.assertTrue(memdb.prohibited("ak" + "ia" + "abcd" * 4))
+
+    def test_followup_repeated_prefix(self):
+        with self.loaded() as memdb:
+            line = "sk-" * 12000
+            start = time.process_time()
+            self.assertFalse(memdb.prohibited(line))
+            self.assertLess(time.process_time() - start, 0.5)
+            self.assertTrue(memdb.prohibited(line + "1"))
+
     def test_no_character_around_a_secret_hides_it(self):
         letters, mixed = "abcdEFGH" * 4, "a1B2" * 9
         values = {"token: %s" % letters: "token", "API_KEY=%s" % letters: "token", "Password: hunter2%s" % letters: "token",
@@ -1519,6 +1541,24 @@ class Dedup(Case):
         self.assertIn(" merged=1 superseded=1 ", self.out)  # only the pair whose subject really is the same
         self.run_("dedup")
         self.assertIn(" merged=0 superseded=0 queued=0 ", self.out)
+        self.run_("verify")
+
+    def test_followup_subject_form(self):
+        for n, subject in enumerate((" user-A ", "user-A", wide("user-A"))):
+            self.write("World/%d.md" % n, '---\nsubject_id: "%s"\ntitle: T\nvalid_from: 2027-01-01\n---\nSame\n' % subject)
+        self.run_("migrate")
+        self.run_("dedup")
+        self.assertIn("merged=1 superseded=2", self.out)
+
+    def test_followup_quoted_marker_and_tab(self):
+        ids = ("!bob", "a\tb")
+        for n, ident in enumerate(ids):
+            self.write("World/%d.md" % n, '---\nid: "%s"\n---\nSame\n' % ident)
+        self.run_("migrate")
+        for n, ident in enumerate(ids):
+            with self.subTest(n=n):
+                self.add("Newer", "T", "entity", "--supersedes", n + 1)
+                self.assertIn('id: "%s"' % ident, (self.paios / ("World/%d.md" % n)).read_text())
         self.run_("verify")
 
     def test_quoted_ids_keep_their_bytes_and_compare_normalised(self):
