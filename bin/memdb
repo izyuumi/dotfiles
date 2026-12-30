@@ -256,6 +256,8 @@ KEY = re.compile(r"""(["']?)(\w[\w .-]*?)\1[ \t]*:(?=\s)""")
 DEEPER = re.compile(r"""(?im)(?:^[ \t]+(?:- +)?|[{,][ \t]*)["']?(?:epistemic[ _-])?status["']?[ \t]*:""")
 DOUBT = re.compile(r"(?i)(?<![a-z])(?:unverified|disputed)(?![a-z])")
 LIVE = ("", "current", "active", "accepted", "confirmed")
+KNOWN = ("", "explicit", "explicit_and_repeated", "observed", "reported_and_observed", "inferred", "third_party",
+         "generated_view", "verified", "confirmed")
 
 
 def read_front(text):
@@ -282,6 +284,9 @@ def read_front(text):
             keys.append(re.sub(r"[ .-]", "_", key.group(2).lower()))
             found.append([keys[-1], line])
         elif found and re.match(r"[ \t]|-\s", inner):
+            while len(found) > 1 and not found[-1][0]:  # a blank line or comment inside a value belongs to it
+                gap = found.pop()[1]
+                found[-1][1] += gap
             found[-1][1] += line
         else:
             clear = False
@@ -306,9 +311,9 @@ def patched(text, wanted):
 
 
 def doubtful(text):
-    """True if the page's epistemic status is unverified or disputed, or is not a plain word."""
-    value = front_matter(text).get("epistemic_status", "")
-    return bool(DOUBT.search(value) or not re.fullmatch(r"[\w -]*", value) or spread(text, "epistemic_status"))
+    """True if the page's epistemic status is not one of the known sound ones."""
+    value = front_matter(text).get("epistemic_status", "").lower()
+    return value not in KNOWN or spread(text, "epistemic_status")
 
 
 def spread(text, name):
@@ -1046,6 +1051,16 @@ def claim_page(db, key, old):
         end = heir if heir and record(db, heir)["revises"] == end else None
     if view and not end:
         raise Fail("--path belongs to another record; supersede that record instead")
+    # The Mac's disk ignores case and Unicode form, so a second spelling would be a second name for one file.
+    fold = lambda name: unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+    folder, parts = ROOTS["paios"], key.split(":", 1)[1].split("/")
+    others = [path for path, in db.execute("SELECT path FROM views") if path != key and fold(path) == fold(key)]
+    for part in parts:
+        names = os.listdir(folder) if folder.is_dir() and not folder.is_symlink() else []
+        others += [name for name in names if name != part and fold(name) == fold(part)]
+        folder = folder / part
+    if others:
+        raise Fail("--path differs from an existing name only in case or Unicode form; use the existing spelling")
     try:
         # Making the folders now, before anything is saved, is the one check that covers every reason it could fail.
         with folder_of(key, create=True) as (folder, name):
@@ -1087,6 +1102,9 @@ def cmd_add(args):
     hits += ["front matter id: " + rule for _, rule in prohibited(origin or "")]
     if hits:
         raise Fail("refused, prohibited content:\n  " + "\n  ".join(hits))
+    if stated(text) != "live":
+        raise Fail("the front matter does not say the text is current; a new record is a current fact, so check it"
+                   " and set its status first")
 
     identity = [*given.values(), args.confidence, args.supersedes, args.path, text]
     source_key = "add:" + sha(json.dumps(identity).encode())
@@ -1133,7 +1151,8 @@ def dedup(db):
         front = sorted(raw.replace("\r", "") for key, raw in read_front(row["text"])[0]
                        if key not in ("id", "created", "updated"))
         groups.setdefault((*(row[name] for name in ("label", "kind", "subject", "scope", "effective", "context")),
-                           source, *front, normalise(body_of(row["text"]))), []).append(row)
+                           # Without a subject, only the page's own ID can tell two people or things apart.
+                           source, "" if row["subject"] else row["origin_id"], *front, normalise(body_of(row["text"]))), []).append(row)
     merged = superseded = queued = 0
     left = []
     for group in groups.values():

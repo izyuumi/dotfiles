@@ -69,6 +69,10 @@ def page(status="current", body="Body.", **fields):
     return "---\n%s---\n\n%s\n" % (front, body)
 
 
+def mode(path):
+    return stat.S_IMODE(path.stat().st_mode)
+
+
 class Case(unittest.TestCase):
     maxDiff = None
 
@@ -309,6 +313,8 @@ class Import(Case):
             "held words": front("epistemic_status: reported_disputed"),
             "held twice": front("epistemic_status: explicit", '"epistemic_status": disputed'),
             "held repeated title": front("title: held repeated title", "title: held repeated title"),
+            "held unclear": front("epistemic_status: unclear"),
+            "held gap": front("epistemic_status: |", "", "  disputed"),
             "held uneven": front("  type: entity", "status: disputed"),
             "held nested": front("review:", "  status: disputed"),
             "held flow": front("review: {status: disputed}"),
@@ -710,9 +716,22 @@ class AddAndSearch(Case):
         self.assertEqual(self.sql("SELECT count(*) FROM memories"), [(6,)])
         self.run_("verify")
 
+    def test_a_text_that_says_it_is_not_current_is_refused(self):
+        for text in (page("disputed"), page("historical"), page("superseded"), page(epistemic_status="unverified")):
+            self.run_("add", "--kind", "fact", "--label", "L", "--source", "s", stdin=text, code=1)
+        self.assertFalse(self.state.exists())
+        self.add(page("active"))
 
-def mode(path):
-    return stat.S_IMODE(path.stat().st_mode)
+    def test_path_in_another_spelling_is_refused(self):
+        self.write("Knowledge/Preferences/Peach.md", page())
+        self.run_("migrate")
+        self.add("Yes", "Caf\u00e9", "preference", "--path", "World/Caf\u00e9.md")
+        for path in ("Knowledge/preferences/Tea.md", "Knowledge/Preferences/peach.md", "World/Cafe\u0301.md"):
+            self.run_("add", "--kind", "preference", "--label", "L", "--source", "s", "--path", path, stdin="No", code=1)
+            self.assertIn("existing spelling", self.err)
+        self.assertEqual(self.sql("SELECT count(*) FROM memories"), [(2,)])
+        self.run_("migrate")
+        self.run_("verify")
 
 
 class Views(Case):
@@ -771,12 +790,11 @@ class Views(Case):
         self.run_("queue", "settle", 1, "--confirm", "--reason", "checked")
         self.assertEqual(source.read_bytes(), text.replace('"disputed" # reason', "current").encode())
         self.assertEqual(self.body(1), text.encode())
-        self.add(page("historical", "New.", id="other-id"), "B", "entity", "--supersedes", 1)
+        self.add(page("active", "New.", id="other-id"), "B", "entity", "--supersedes", 1)
         shown = source.read_text()
         self.assertIn("\nid: entity-a\n", shown)
-        self.assertIn("\nstatus: current\n", shown)
+        self.assertIn("\nstatus: active\n", shown)
         self.assertNotIn("other-id", shown)
-        self.assertNotIn("historical", shown)
         self.run_("verify")
 
     def test_only_a_revision_takes_over_a_page(self):
@@ -1360,6 +1378,16 @@ class Dedup(Case):
         self.assertEqual(self.dump(), dump)
         self.assertEqual(self.tree(), tree)
         self.run_("verify")
+
+
+    def test_front_matter_that_differs_is_not_merged(self):
+        for name, days in (("a", "allow:\n  - Mon\n\n  - Tue\ndeny:\n  - Fri"), ("b", "allow:\n  - Mon\ndeny:\n  - Fri\n\n  - Tue")):
+            self.write("World/%s.md" % name, "---\ntitle: Calls\nsubject_id: u\nvalid_from: 2027-01-01\n%s\n---\nRules.\n" % days)
+        self.run_("migrate")
+        self.add("---\nid: ann\n---\nNo", "Opt-in", "fact", "--path", "World/Ann.md")
+        self.add("---\nid: bob\n---\nNo", "Opt-in", "fact", "--path", "World/Bob.md")
+        self.run_("dedup")
+        self.assertIn("merged=0 superseded=0 queued=2", self.out)
 
 
 class Queue(Case):

@@ -111,7 +111,7 @@ when a correction is added, so the live run checks `--expect` against a fresh dr
   silently. `verify` counts rows and sections again without the parser.
 - Front matter supplies original ID, kind, dates, scope and confidence.
 - An import starts live only if its status is absent, `current`, `active`, `accepted` or
-  `confirmed`, and its `epistemic_status` is not unverified, disputed or unclear.
+  `confirmed`, and its `epistemic_status` is absent or one of the known sound values.
   `superseded` starts as superseded. Anything else starts as held, and is queued. So
   does a page whose front matter another reader could take differently (repeated keys,
   uneven indentation, a status below the top level), and a workspace note that contains
@@ -161,7 +161,9 @@ on the same volume as the views.
 
 View paths must be relative, under `Knowledge/` or `World/`, with no `..`. Folders are
 opened one by one without following symlinks below the PAIOS root. `add --path` saves
-nothing if the page's folder cannot be created or written.
+nothing if the page's folder cannot be created or written, or if the path differs from
+an existing name only in case or Unicode form. `add` also refuses a text whose own front
+matter does not say it is current.
 
 ## Dedup
 
@@ -171,7 +173,8 @@ Rules only, no model.
   other than `id`, `created` and `updated` are equal, and so are the bodies after
   normalising Unicode form, trailing and inner whitespace, `*` and `-` bullets and
   paired bold markers. Without an effective date the source must be equal too: two
-  sources may tell of two events. Indentation, the space after a list marker and blank
+  sources may tell of two events. Without a subject the page ID must be equal.
+  Indentation, the space after a list marker and blank
   lines between blocks count; several blank lines are one. Lines with code are compared
   as they are, and bodies with code fences must be identical. Words, numbers, signs (`+`
   included), units and negation are never normalised away.
