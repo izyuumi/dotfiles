@@ -84,7 +84,8 @@ command: fix the reported file and run `memdb render`.
 addresses, with or without a postcode, in the text, the file name and every metadata
 field. They print the location and the rule that matched, never the value. A name that
 itself matches is printed as `<redacted name>`. This is pattern matching: it catches
-common forms, not every possible one.
+common forms, not every possible one. It reads an NFKC copy, ignores case and
+invisible characters, and ends a token at anything but an ASCII letter or digit.
 
 ## Migration
 
@@ -174,8 +175,9 @@ Rules only, no model.
   normalising Unicode form, trailing and inner whitespace, `*` and `-` bullets and
   paired bold markers. Without an effective date the source must be equal too: two
   sources may tell of two events. Without a subject the page ID must be equal,
-  and with neither nothing merges. A blank subject or ID, or one that is not a plain
-  value on one line, counts as missing.
+  and with neither nothing merges. Subjects and IDs are compared in one form only: NFKC, with every separator, control and invisible format
+  character read as a space, and spaces trimmed and collapsed. What is then blank, or
+  was more than one line, counts as missing. The page keeps the ID as it was written.
   Indentation, the space after a list marker and blank
   lines between blocks count; several blank lines are one. Lines with code are compared
   as they are, and bodies with code fences must be identical. Words, numbers, signs (`+`

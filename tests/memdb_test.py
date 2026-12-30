@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -68,6 +69,16 @@ def page(status="current", body="Body.", **fields):
     fields = {"type": "preference", "status": status, "subject_id": "user", "scope": "test", **fields}
     front = "".join("%s: %s\n" % item for item in fields.items() if item[1] is not None)
     return "---\n%s---\n\n%s\n" % (front, body)
+
+
+# Every separator, control and format character there is, rather than the ones somebody thought of.
+BLANKS = [c for c in map(chr, range(sys.maxunicode + 1)) if unicodedata.category(c) in ("Zs", "Zl", "Zp", "Cc", "Cf")]
+BREAKS = [c for c in BLANKS if len(("a%sb" % c).splitlines()) > 1]
+
+
+def wide(text):
+    """The fullwidth form of ASCII text."""
+    return "".join("\u3000" if c == " " else chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in text)
 
 
 def mode(path):
@@ -528,6 +539,7 @@ SECRETS = {
                 "123 sample Street, Exampleton, CA 90000", "ship to 123 sample street, exampleton, ca 90000",
                 "123 SAMPLE STREET\nEXAMPLETON CA 90000", "12 old mill rd\nexampleton, new york 10000",
                 "9 sample lane, exampleton, in 46000", "9 Sample Drive\nExampleton ID 83700",
+                "9 sample lane\nexampleton in 46000", "9 \u00c9xample Pe\u00f1a Street\u3001Exampleton CA 90000",
                 "\u4f4f\u6240123 Sample Street, Exampleton, CA 90000\u3067\u3059"],
 }
 LOOKALIKES = [
@@ -543,7 +555,8 @@ LOOKALIKES = [
     "架空区の会議は1-2時間", "架空市 第3号議案", "架空市 12-25", "架空区の1番目", "架空町3-4日",
     "token: internationalisation", "secret: some-very-long-hyphenated-name", "5 Star Way of life, see page 12345",
     "2027 Spring Drive\nCampaign ID 12345", "2027 spring drive, campaign id 12345", "3 events take place in 12345 homes",
-    "token: internationalisation\u306e\u8a71",
+    "token: internationalisation\u306e\u8a71", "asiapacificregionalmeeting", "Asia-Pacific",
+    "call 090-1234-5678", "\u67b6\u7a7a\u5e02 1-2-3-4-5",
     "bearer of good news", "the bearer tokens expire",
     "2027-01-02T03:04:05.123456+09:00", "snowflake 1234567890123456789", "version 1.2.3-4567",
 ]
@@ -570,9 +583,39 @@ class Refusals(Case):
             with self.subTest(value=value):
                 self.add(value)
 
+    def test_no_character_around_a_secret_hides_it(self):
+        letters, mixed = "abcdEFGH" * 4, "a1B2" * 9
+        values = {"token: %s" % letters: "token", "API_KEY=%s" % letters: "token", "Password: hunter2%s" % letters: "token",
+                  "gh" + "p_" + mixed: "token", "GH" + "P_" + mixed: "token", "AK" + "IA" + "ABCD2345" * 2: "token",
+                  "bearer " + letters: "token", "4111 1111 " + "1111 1111": "card", "411111" + "1111111111": "card",
+                  "123 Sample Street, Exampleton, CA 90000": "address", "架空区見本町1-2-3": "address"}
+        marks = [chr(n) for n in range(33, 127) if not chr(n).isalnum()]
+        others = ["\u3092", "\u3042", "\u6f22", "\u00e9", "\u2014", "\u300d"]
+        with self.loaded() as memdb:
+            for value, rule in values.items():
+                for text in (value.upper(), value.lower(), wide(value.upper()), wide(value.lower())):
+                    for around in (text, text + "\uff3f\u30e1\u30e2", text + "\uff0dnote", "\u3092" + text):
+                        self.assertIn(rule, [name for _, name in memdb.prohibited(around)], text[:9])
+                for text in (value, wide(value)):
+                    for mark in BLANKS + others + marks + [wide(m) for m in marks]:
+                        for around in (text + mark, text + mark + "\u30e1\u30e2", text + mark + "note", mark + text):
+                            found = [name for _, name in memdb.prohibited(around)]
+                            self.assertIn(rule, found, (rule, text[:9], hex(ord(mark)), around.index(mark)))
+            for mark in BLANKS:
+                for text in ("token:%s%s" % (mark, letters), "token%s=%s" % (mark, letters), "bearer %s%s" % (mark, letters),
+                             "123%sSample%sStreet, Exampleton,%sCA%s90000" % ((mark,) * 4)):
+                    if mark not in BREAKS or "123" not in text:
+                        self.assertTrue(memdb.prohibited(text), (text[:6], hex(ord(mark))))
+
+    def test_lookalikes_pass_in_fullwidth_too(self):
+        with self.loaded() as memdb:
+            for value in LOOKALIKES:
+                self.assertEqual(memdb.prohibited(value), [], value)
+                self.assertEqual(memdb.prohibited(wide(value)), [], value)
+
     def test_long_lines_are_checked_quickly(self):
         with self.loaded() as memdb:
-            for text in ("_" * 16000, "a_" * 8000, "_-" * 8000):
+            for text in ("_" * 16000, "a_" * 8000, "_-" * 8000, "a" * 16000, "1 a " * 4000, "\u200b" * 16000):
                 start = time.process_time()
                 self.assertEqual(memdb.prohibited(text), [])
                 self.assertLess(time.process_time() - start, 0.5)
@@ -1434,6 +1477,66 @@ class Dedup(Case):
                 (None, "subject_id: |+\n  %s\n")):
             with self.subTest(add=add, front=front):
                 both(add, front)
+
+    def test_identity_ignores_form_and_blanks(self):
+        with self.loaded() as memdb:
+            for value in ("user-A", "\u5c71\u7530", "a b"):
+                self.assertEqual(memdb.identity(value), value)
+                self.assertEqual(memdb.identity(wide(value)), value)
+                for blank in BLANKS:
+                    for text in (blank + value, value + blank, blank * 2 + value + blank, blank + wide(value) + " " + blank):
+                        self.assertEqual(memdb.identity(text), value, hex(ord(blank)))
+            for blank in BLANKS:
+                for text in (blank, blank * 3, " " + blank, blank + "-" + blank, "_" + blank):
+                    self.assertEqual(memdb.identity(text), "", hex(ord(blank)))
+                self.assertEqual(memdb.identity("a%sb" % blank), "" if blank in BREAKS else "a b", hex(ord(blank)))
+                self.assertEqual(memdb.identity("a%s %sb" % (blank, blank)), "" if blank in BREAKS else "a b")
+            self.assertEqual(memdb.identity(None), "")
+
+    def test_records_without_an_identity_never_merge(self):
+        """One store, one pair per character: as a subject on `add`, and as a page ID on import."""
+        blanks = [c for c in BLANKS if c not in "\n\r"]
+        for n, blank in enumerate(blanks):
+            for side in "ab":
+                for part, value in (("only", blank * 2), ("inside", "x%sy" % blank)):
+                    if part == "only" or blank in BREAKS:
+                        self.write("World/%d %s %s.md" % (n, part, side), "---\ntitle: T%d %s\nvalid_from: 2027-01-01\nid: \"%s\"\n---\n"
+                                   "Same %d %s\n" % (n, part, value, n, part))
+        self.run_("migrate")
+        for end in ("", "\n"):
+            self.add("Text" + end, "L", "fact", "--effective", "2027-01-01", "--subject", "S")
+        with self.loaded() as memdb:
+            db = memdb.connect(write=True)
+            with memdb.transaction(db):
+                for n, blank in enumerate(blanks):  # the command line refuses most of these, an older store may not have
+                    for side in "ab":
+                        memdb.insert(db, "memories", created="c", updated="u", effective="2027-01-01", source=side,
+                                     source_key="k%d%s" % (n, side), kind="k", subject=blank, scope="", label="K%d" % n,
+                                     text="Row %d" % n, context="", status="live", reason="", origin_id=blank)
+            db.close()
+        self.run_("render")
+        self.run_("dedup")
+        self.assertIn(" merged=1 superseded=1 ", self.out)  # only the pair whose subject really is the same
+        self.run_("dedup")
+        self.assertIn(" merged=0 superseded=0 queued=0 ", self.out)
+        self.run_("verify")
+
+    def test_quoted_ids_keep_their_bytes_and_compare_normalised(self):
+        pages = {}
+        for name, ident in (("a", " user-A "), ("b", "user-A"), ("c", "\uff55\uff53\uff45\uff52-A\u00a0"), ("d", " user-B ")):
+            text = '---\nid: "%s"\ntitle: T\nvalid_from: 2027-01-01\n---\nSame\n' % ident
+            pages[name] = (self.write("World/%s.md" % name, text), text)
+        self.run_("migrate")
+        for path, text in pages.values():
+            self.assertEqual(path.read_text(), text)
+        self.run_("verify")
+        self.run_("dedup")
+        self.assertIn("merged=1 superseded=2 queued=1", self.out)
+        for name in "ad":
+            self.assertEqual(pages[name][0].read_text(), pages[name][1])
+        self.add("Newer", "T", "entity", "--supersedes", 4)
+        self.assertIn('id: " user-B "', pages["d"][0].read_text())
+        self.run_("verify")
 
     def test_get_names_the_state_at_the_end_of_the_chain(self):
         for name in "ab":
