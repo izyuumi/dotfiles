@@ -5,7 +5,12 @@ All fixtures are invented. Secret-shaped ones are assembled at run time so that 
 scanners do not flag this file.
 """
 
+import contextlib
+import fcntl
 import hashlib
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
 import re
@@ -17,7 +22,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
+sys.dont_write_bytecode = True
 BIN = Path(__file__).resolve().parent.parent / "bin"
 MEMDB = BIN / "memdb"
 NOON = "2027-03-10T12:00:00+09:00"
@@ -90,6 +98,26 @@ class Case(unittest.TestCase):
         self.assertNotIn(b"Traceback", done.stderr)
         self.out, self.err = done.stdout.decode(), done.stderr.decode()
         return self.out
+
+    @contextlib.contextmanager
+    def loaded(self):
+        """bin/memdb as a module, for tests that must act in the middle of a command."""
+        with mock.patch.dict(os.environ, self.env(), clear=True):
+            loader = importlib.machinery.SourceFileLoader("memdb_cli", str(MEMDB))
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader("memdb_cli", loader))
+            loader.exec_module(module)
+
+            def main(*args, stdin="", code=0):
+                out, err = io.StringIO(), io.StringIO()
+                source = SimpleNamespace(buffer=io.BytesIO(stdin.encode()))
+                with mock.patch.object(sys, "argv", ["memdb", *map(str, args)]), mock.patch.object(sys, "stdin", source), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    result = module.main()
+                self.out, self.err = out.getvalue(), err.getvalue()
+                self.assertEqual(result, code, self.out + self.err)
+                return self.out
+            module.run = main
+            yield module
 
     def write(self, rel, text, root=None):
         path = (root or self.paios) / rel
@@ -248,14 +276,24 @@ class Import(Case):
         self.assertEqual({p for p, in self.sql("SELECT path FROM sources")}, {"paios:" + rel for rel in kept})
 
     def test_starting_states(self):
-        for name, status in (("a", "disputed"), ("b", "historical"), ("c", "unverified"), ("d", "superseded"),
-                             ("e", "closed"), ("f", "accepted")):
-            self.write("Knowledge/Entities/%s.md" % name, page(status, title=name))
-        self.write("Knowledge/Entities/g.md", page("current", "The word unverified in prose.", title="g"))
-        out = self.run_("migrate")
-        self.assertIn("records 7 = live 3 + superseded 1 + held 3", out)
-        self.assertEqual("".join(x for x, in self.sql("SELECT label FROM memories WHERE status='held' ORDER BY 1")), "abc")
-        self.assertEqual(self.sql("SELECT count(*) FROM queue"), [(3,)])
+        starts = {
+            "live": (None, "current", "active", "Accepted", "confirmed", '"current" # checked', "", "null"),
+            "superseded": ("superseded", "'superseded' # merged"),
+            "held": ("disputed", "historical", "unverified", "closed", "recorded", '"disputed" # reason', "'disputed'# x",
+                     "[disputed]", ">\n  disputed", "\n  - disputed", "current\nstatus: disputed", "current\nStatus: disputed")}
+        for state, values in starts.items():
+            for number, status in enumerate(values):
+                self.write("Knowledge/Entities/%s %d.md" % (state, number), page(status))
+        self.write("Knowledge/Entities/live prose.md", page("current", "The word unverified in prose."))
+        self.write("Knowledge/Entities/held key.md", page(None, **{'"status"': "disputed"}))
+        self.write("Knowledge/Entities/held evidence.md", page(epistemic_status="Disputed"))
+        self.write("Knowledge/Entities/held open.md", "---\nstatus: disputed\n\nThe front matter never ends.\n")
+        self.run_("migrate")
+        for label, state in self.sql("SELECT label, status FROM memories"):
+            with self.subTest(label=label):
+                self.assertEqual(state, label.split(" ")[0])
+        self.assertEqual(self.sql("SELECT count(*) FROM queue"), [(len(starts["held"]) + 3,)])
+        self.run_("verify")
 
     def test_dry_run_writes_nothing(self):
         self.standard()
@@ -300,6 +338,53 @@ class Import(Case):
         self.assertIn("Learning/Corrections.md", self.err)
         self.assertEqual(self.dump(), before)
 
+    def test_missing_source_is_an_error(self):
+        self.standard()
+        self.run_("migrate")
+        before = self.dump()
+        (self.workspace / "memory/top.md").unlink()
+        self.run_("migrate", code=1)
+        self.assertIn("memory/top.md: missing", self.err)
+        self.assertEqual(self.dump(), before)
+
+    def test_empty_page(self):
+        empty = self.write("World/Empty.md", "")
+        before = empty.stat().st_ino
+        self.run_("migrate")
+        self.run_("verify")
+        self.run_("render")
+        self.run_("migrate")
+        self.assertEqual((empty.read_bytes(), empty.stat().st_ino), (b"", before))
+
+    def test_dated_row_inside_a_section_aborts(self):
+        self.write("Learning/Corrections.md", CORRECTIONS + "\n\n| 2027-02-08 | Door | red | grey |\n")
+        self.run_("migrate", code=1)
+        self.assertIn("Corrections.md:%d: " % (CORRECTIONS.count("\n") + 3), self.err)
+        self.assertNotIn("Door", self.err)
+        self.assertFalse(self.state.exists())
+
+    def test_verify_counts_rows_without_the_parser(self):
+        self.write("Learning/Corrections.md", CORRECTIONS)
+        with self.loaded() as memdb:
+            parse = memdb.correction_units
+            memdb.correction_units = lambda data: (parse(data)[0][1:], [])
+            memdb.run("migrate")
+            memdb.run("verify", code=1)
+            self.assertIn("Corrections.md", self.err)
+
+    def test_corrections_are_dated_evidence(self):
+        self.standard()
+        self.run_("migrate")
+        index = (self.workspace / "MEMORY.md").read_text()
+        self.assertIn("2 — Correction 2027-02-03: Lamp colour\n", index)
+        self.assertIn("— Correction: Scope notes\n", index)
+        self.assertIn("Correction 2027-02-03: Lamp colour", self.run_("search", "lamp"))
+        note = "records what was corrected on 2027-02-03. The matching page or a newer record is the current fact."
+        self.assertIn(note, (self.state / "current/2.md").read_text())
+        self.assertIn(note, self.run_("get", 2).split("\n\n")[0])
+        self.assertNotIn("current fact", self.run_("get", 1))
+        self.assertEqual(self.body(2), b"| 2027-02-03 | Lamp colour | blue | green |")
+
     def test_unaccounted_line_aborts(self):
         for line in ("stray words", "| not dated | x |", "### small heading", "| 2027-1-1 | x |"):
             with self.subTest(line=line):
@@ -339,19 +424,26 @@ SECRETS = {
     "private-key": ["-----BEGIN " + "OPENSSH PRIVATE KEY-----"],
     "token": ["gh" + "p_" + "a1B2" * 9, "sk-" + "ant-api03-" + "Ab1_" * 8, "AK" + "IA" + "ABCD2345" * 2,
               "xox" + "b-1234567890-abcdefghij", "ey" + "JhbGciOi.ey" + "JzdWIiOi.c2lnbmF0dXJl",
-              "password" + ": hunter2hunter2", "https://bob:" + "s3cretpw@example.test/"],
+              "Bearer " + "abcdefghijKLMNOPqrstuv", "password" + ": hunter2hunter2", "https://bob:" + "s3cretpw@example.test/"],
     "card": ["4111 1111 " + "1111 1111", "4111-1111-" + "1111-1111", "411111" + "1111111111", "3782 822463 " + "10005",
              "４１１１ １１１１ " + "１１１１ １１１１"],
     "address": ["〒100-0000 東京都架空区見本町1-2-3", "架空市例町12番地4 (999-0000)", "〒100-0000\n架空区見本1丁目2番3号",
-                "1-2-3 Sample, Kaku-ku 100-0000", "〒１００−００００ 架空区見本町１−２−３"],
+                "1-2-3 Sample, Kaku-ku 100-0000", "〒１００−００００ 架空区見本町１−２−３",
+                "見本町1-2-3 without the code", "東京都架空区見本1丁目2番3号", "架空市例町12番地4", "架空区みなと２−３",
+                "架空市例台三丁目", "架空区見本 4-5-6 例ビル", "架空市大字例1234番地", "架空区例町3番5号"],
 }
 LOOKALIKES = [
     "event-5b8f32c758ddf4dfc3cec803ad544228", "message 1786021255167 and 1786021368350 and 1786021700294",
     "2fdcf580-acb8-45f4-9747-a07010f435da", "00000000-1111-2222-3333-4111111111111111",
     "sha256 " + "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "4111 1111 1111 1112", "0.4111111111111111", "Kyoto, 東京都港区 and 福岡市", "postal area 100-0000",
-    "phone 03-1234-5678", "見本町1-2-3 without the code", "risk-assessment-of-something-quite-long-2027",
+    "phone 03-1234-5678", "risk-assessment-of-something-quite-long-2027",
     "the token: see the vault", "password: kept in 1Password", "Pay with card ending 1111",
+    "京都市 2027-01-02", "架空市で2027-1-2に開催", "架空市 1-3月", "市場規模 3-5%", "架空区 2-3人", "町内会 2-3回",
+    "架空市バス5番", "架空市営地下鉄3号線", "架空市 国道16号", "架空市は台風10号の影響", "架空市役所 2番窓口",
+    "架空市外局番 03-1234-5678", "架空市 NH-106-2", "架空市 注文番号 123-456-78", "架空市 v1.2.3-4", "架空町 10:30-11:30",
+    "架空区の会議は1-2時間", "架空市 第3号議案", "架空市 12-25", "架空区の1番目", "架空町3-4日",
+    "bearer of good news", "the bearer tokens expire",
     "2027-01-02T03:04:05.123456+09:00", "snowflake 1234567890123456789", "version 1.2.3-4567",
 ]
 
@@ -364,7 +456,7 @@ class Refusals(Case):
                     self.run_("add", "--kind", "fact", "--label", "L", "--source", "s",
                               stdin="fine\n" + value, code=1)
                     self.assertRegex(self.err, r"line [23]: %s" % rule)
-                    for piece in value.split("\n"):
+                    for piece in filter(None, value.split("\n")):
                         self.assertNotIn(piece, self.out + self.err)
         self.assertFalse(self.state.exists())
 
@@ -389,6 +481,37 @@ class Refusals(Case):
         self.assertIn("memory/b.md:1: address", self.err)
         self.assertNotIn("1111", self.err)
         self.assertEqual(self.tree(), before)
+
+    def test_prohibited_names_are_refused_and_redacted(self):
+        secret = SECRETS["token"][0]
+        self.write("World/%s.md" % secret, "harmless")
+        self.write("memory/%s/x.md" % secret, SECRETS["card"][0], self.workspace)
+        self.run_("migrate", code=1)
+        self.assertNotIn(secret, self.out + self.err)
+        self.assertIn("<redacted name>: name: token", self.err)
+        self.assertIn("<redacted name>:1: card", self.err)
+        shutil.rmtree(self.workspace / "memory")
+        self.run_("migrate", "--leave", "World/%s.md" % secret)
+        self.assertNotIn(secret, self.out + self.err)
+        self.assertNotIn(secret, self.dump())
+        self.write("current/%s.md" % secret, "x", self.state)
+        self.run_("verify", code=1)
+        self.assertNotIn(secret, self.err)
+
+    def test_derived_metadata_is_scanned(self):
+        # The words only form a card number once the front matter is parsed.
+        first, last = SECRETS["card"][0].rsplit(" ", 1)
+        self.write("Learning/Corrections.md", "# C\n\n" + HEADER + "| 2027-02-03 | %s\t%s | a | b |\n" % (first, last))
+        self.run_("migrate", code=1)
+        self.assertIn("label: card", self.err)
+        self.assertNotIn(last, self.err)
+
+    def test_path_in_a_system_error_is_redacted(self):
+        secret = SECRETS["token"][0]
+        self.write("home", "a file", self.home)
+        self.run_("add", "--kind", "fact", "--label", "L", "--source", "s", stdin="x", code=1,
+                  MEMDB_HOME=str(self.home / "home" / secret))
+        self.assertNotIn(secret, self.err)
 
     def test_body_as_argument_is_not_echoed(self):
         self.run_("add", "--kind", "fact", "--label", "L", "--source", "s", "my private words", code=2)
@@ -417,7 +540,18 @@ class Guards(Case):
                 "INSERT OR REPLACE INTO memories SELECT * FROM memories WHERE id = 2",
                 "INSERT OR REPLACE INTO sources SELECT * FROM sources WHERE id = 1",
                 "INSERT OR REPLACE INTO events SELECT * FROM events WHERE id = 1",
-                "UPDATE OR REPLACE memories SET id = 3 WHERE id = 2"):
+                *("UPDATE %s %s SET %s = 3 WHERE id = 2" % (how, table, name) for how in ("", "OR REPLACE")
+                  for table in ("memories", "sources", "events") for name in ("id", "rowid", "oid", "_rowid_")),
+                "UPDATE OR REPLACE memories SET source_key = (SELECT source_key FROM memories WHERE id = 3) WHERE id = 2",
+                "UPDATE memories SET revises = 3 WHERE id = 2",
+                *("INSERT OR REPLACE INTO %s (%s) VALUES (2, '2027', '', '', '', 'new', '', '', '', '', '', '', 'live', '')"
+                  % ("memories", ", ".join([name, "created", "updated", "effective", "source", "source_key", "kind", "subject",
+                                              "scope", "label", "text", "context", "status", "reason"]))
+                  for name in ("id", "rowid", "oid", "_rowid_")),
+                *("INSERT OR REPLACE INTO sources (%s, path, sha256, bytes) VALUES (1, 'x', '', '')" % name
+                  for name in ("rowid", "oid", "_rowid_")),
+                *("INSERT OR REPLACE INTO events (%s, at, action, actor) VALUES (1, '', '', '')" % name
+                  for name in ("rowid", "oid", "_rowid_"))):
             with self.subTest(query=query):
                 self.refuse(query)
         self.assertEqual(self.dump(), before)
@@ -543,7 +677,44 @@ class Views(Case):
         self.assertIn("10 — Black tea", (self.workspace / "MEMORY.md").read_text())
         successor = page(body="With its own front matter.")
         self.add(successor, "Third", "preference", "--supersedes", 10)
-        self.assertEqual((self.paios / self.tea).read_text(), successor)
+        self.assertEqual((self.paios / self.tea).read_text(), successor.replace("\n---\n", "\nid: preference-tea\n---\n"))
+        self.assertEqual(self.body(11), successor.encode())
+        self.run_("verify")
+
+    def test_view_shows_the_stores_status_and_the_pages_id(self):
+        text = page('"disputed" # reason', id="entity-a", title="A", tags="\n  - x").replace("\n", "\r\n")
+        source = self.write("Knowledge/Entities/a.md", text)
+        self.run_("migrate")
+        self.assertEqual(source.read_bytes(), text.encode())
+        self.run_("queue", "settle", 1, "--confirm", "--reason", "checked")
+        self.assertEqual(source.read_bytes(), text.replace('"disputed" # reason', "current").encode())
+        self.assertEqual(self.body(1), text.encode())
+        self.add(page("historical", "New.", id="other-id"), "B", "entity", "--supersedes", 1)
+        shown = source.read_text()
+        self.assertIn("\nid: entity-a\n", shown)
+        self.assertIn("\nstatus: current\n", shown)
+        self.assertNotIn("other-id", shown)
+        self.assertNotIn("historical", shown)
+        self.run_("verify")
+
+    def test_only_a_revision_takes_over_a_page(self):
+        source = self.write("World/Shop.md", page("disputed", "Open on Monday.", type="note", id="shop"))
+        self.write("memory/diary.md", "Unrelated private words.\n", self.workspace)
+        self.write("memory/other.md", "---\nkind: secretive\n---\nOther.\n", self.workspace)
+        self.run_("migrate")
+        before = source.read_bytes()
+        self.run_("queue", "settle", 1, "--supersede", 1, "--by", 3, "--reason", "r", code=1)
+        self.assertEqual(source.read_bytes(), before)
+        self.run_("queue", "settle", 1, "--supersede", 1, "--by", 2, "--reason", "r")
+        shown = source.read_text()
+        for part in ("id: shop", "status: superseded", "memdb ID 2"):
+            self.assertIn(part, shown)
+        self.assertNotIn("private words", shown)
+        self.assertNotIn("[[", shown)
+        # A revision of the winner does not inherit the page either.
+        self.add("Newer private words.", "Diary", "note", "--supersedes", 2)
+        self.assertIn("memdb ID 4", source.read_text())
+        self.assertNotIn("private words", source.read_text())
         self.run_("verify")
 
     def test_redirect_follows_the_chain(self):
@@ -569,7 +740,8 @@ class Views(Case):
         self.standard()
         self.run_("migrate")
         self.replace(self.paios / self.tea, "my edit")
-        self.add("Now black tea.", "Black tea", "preference", "--supersedes", 1, code=1)
+        self.add("Now black tea.", "Black tea", "preference", "--supersedes", 1, code=3)
+        self.assertIn("saved", self.err)
         self.assertEqual((self.paios / self.tea).read_text(), "my edit")
         self.assertIn("Green tea.md", self.err)
         self.assertNotIn("my edit", self.err)
@@ -577,7 +749,7 @@ class Views(Case):
         self.assertIn("10 — Black tea", (self.workspace / "MEMORY.md").read_text())
         self.assertIn("Green tea.md", (self.paios / "Runtime/Memory Review.md").read_text())
         self.run_("verify", code=1)
-        self.run_("dedup", code=1)
+        self.run_("dedup", code=3)
         self.assertIn("errors=1", self.out)
         (self.paios / self.tea).unlink()
         self.run_("render")
@@ -591,7 +763,7 @@ class Views(Case):
         for path in (self.workspace / "MEMORY.md", self.state / "current/1.md", self.paios / "Runtime/Memory Review.md"):
             with self.subTest(path=path.name):
                 self.replace(path, "my edit")
-                self.run_("render", code=1)
+                self.run_("render", code=3)
                 self.assertEqual(path.read_text(), "my edit")
                 self.run_("verify", code=1)
                 path.unlink()
@@ -617,7 +789,7 @@ class Views(Case):
         self.assertEqual(mine.read_text(), "mine")
         self.assertFalse((self.state / "memory.sqlite").exists() and self.sql("SELECT 1 FROM memories"))
         self.write("MEMORY.md", "never imported", self.workspace)
-        self.add("x", code=1)
+        self.add("x", code=3)
         self.assertEqual((self.workspace / "MEMORY.md").read_text(), "never imported")
 
     def test_path_owned_by_another_record(self):
@@ -646,7 +818,7 @@ class Views(Case):
         outside = self.home / "outside"
         (self.paios / "Knowledge/Preferences").rename(outside)
         (self.paios / "Knowledge/Preferences").symlink_to(outside)
-        self.add("Now black tea.", "Black tea", "preference", "--supersedes", 1, code=1)
+        self.add("Now black tea.", "Black tea", "preference", "--supersedes", 1, code=3)
         self.assertEqual((outside / "Green tea.md").read_bytes(), PAGE.encode())
 
     def crash_state(self, path, target):
@@ -675,7 +847,7 @@ class Views(Case):
         # The same bytes without a stored intention are a hand edit.
         view.unlink()
         view.write_bytes(half)
-        self.run_("render", code=1)
+        self.run_("render", code=3)
         self.assertEqual(view.read_bytes(), half)
 
     def test_kill_during_publish_recovers(self):
@@ -685,12 +857,129 @@ class Views(Case):
         folder = self.paios / "Knowledge/Preferences"
         folder.chmod(0o500)
         self.addCleanup(folder.chmod, 0o700)
-        self.add("Now black tea.", "Black tea", "preference", "--supersedes", 1, code=1)
+        self.add("Now black tea.", "Black tea", "preference", "--supersedes", 1, code=3)
         self.assertEqual((self.paios / self.tea).read_bytes(), PAGE.encode())
         folder.chmod(0o700)
         self.run_("render")
         self.assertIn("Now black tea.", (self.paios / self.tea).read_text())
         self.run_("verify")
+
+    def during_write(self, action):
+        """Run `action` once, while the first new file is being written."""
+        left = [action]
+        return mock.patch("os.fsync", side_effect=lambda fd: left.pop()() if left else None)
+
+    correct = ("add", "--kind", "preference", "--label", "Black tea", "--source", "s", "--supersedes", 1)
+
+    def test_edit_during_publication_survives(self):
+        self.standard()
+        self.run_("migrate")
+        view = self.paios / self.tea
+        with self.loaded() as memdb, self.during_write(lambda: self.replace(view, "my edit")):
+            memdb.run(*self.correct, stdin="Now black tea.", code=3)
+        self.assertIn("Green tea.md", self.err)
+        self.assertEqual(view.read_text(), "my edit")
+        self.assertEqual(list((self.state / "staging").iterdir()), [])
+        self.run_("verify", code=1)
+
+    def test_file_created_during_publication_survives(self):
+        view = self.paios / "World/new.md"
+        with self.loaded() as memdb, self.during_write(lambda: self.write("World/new.md", "mine")):
+            memdb.run("add", "--kind", "fact", "--label", "L", "--source", "s", "--path", "World/new.md", stdin="x", code=3)
+        self.assertEqual(view.read_text(), "mine")
+
+    def test_parent_swapped_for_a_symlink_during_publication(self):
+        outside = self.home / "outside"
+        outside.mkdir()
+
+        def swap():
+            (self.paios / "World").rmdir()
+            (self.paios / "World").symlink_to(outside)
+        (self.paios / "World").mkdir()
+        with self.loaded() as memdb, self.during_write(swap):
+            memdb.run("add", "--kind", "fact", "--label", "L", "--source", "s", "--path", "World/new.md", stdin="x", code=3)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_unrelated_file_beside_a_new_page_survives(self):
+        mine = self.write("World/.test.md.memdb-tmp", "mine")
+        self.add("x", "L", "fact", "--path", "World/test.md")
+        self.assertEqual(mine.read_text(), "mine")
+        self.assertEqual({p.name for p in (self.paios / "World").iterdir()}, {".test.md.memdb-tmp", "test.md"})
+
+    def moves(self, memdb, *steps):
+        """Call one of `steps` before each file move; the moves after the last step are left alone."""
+        steps, move = list(steps), memdb.move
+
+        def moved(*args):
+            if steps:
+                steps.pop(0)()
+            return move(*args)
+        memdb.move = moved
+
+    def test_edit_of_an_obsolete_view_survives(self):
+        for name in "ab":
+            self.add("text " + name, name)
+        gone = self.state / "current/1.md"
+        with self.loaded() as memdb:
+            db = memdb.connect(write=True)
+            self.moves(memdb, lambda: self.replace(gone, "my edit"))
+            problems = memdb.publish(db, {"state:current/1.md": (None, None)})
+            db.close()
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(gone.read_text(), "my edit")
+
+    def test_edit_that_cannot_be_put_back_is_rescued(self):
+        self.standard()
+        self.run_("migrate")
+        view = self.paios / self.tea
+
+        def refuse():
+            raise OSError(13, "Permission denied")
+        with self.loaded() as memdb:
+            db = memdb.connect(write=True)
+            self.moves(memdb, lambda: self.replace(view, "my edit"), refuse, refuse)
+            (key, why), = memdb.publish(db, {"paios:" + self.tea: (1, b"new")})
+            db.close()
+        kept, = (self.state / "rescued").iterdir()
+        self.assertEqual(kept.read_text(), "my edit")
+        self.assertIn("rescued/" + kept.name, why)
+        self.run_("verify", code=1)
+        self.assertIn("rescued/" + kept.name, self.err)
+
+    def test_staging_left_by_an_interrupted_run(self):
+        self.standard()
+        self.run_("migrate")
+        staging = self.state / "staging"
+        self.write("part-1", "half a fi", staging)
+        self.write("swap-1", PAGE, staging)
+        self.write("swap-2", "an edit displaced just before the crash", staging)
+        self.run_("render", code=3)
+        self.assertEqual(list(staging.iterdir()), [])
+        kept, = (self.state / "rescued").iterdir()
+        self.assertEqual(kept.read_text(), "an edit displaced just before the crash")
+        self.assertIn("rescued/" + kept.name, self.err)
+
+    def test_page_that_cannot_be_created_is_refused_before_saving(self):
+        self.standard()
+        self.run_("migrate")
+        self.write("World/file", "ordinary")
+        locked = self.paios / "World/locked"
+        locked.mkdir()
+        locked.chmod(0o500)
+        dump, tree = self.dump(), self.tree()
+        for path in ("World/file/bad.md", "World/file/deeper/bad.md", "World/locked/bad.md", "World/locked/new/bad.md",
+                     "World/%s.md" % ("x" * 300)):
+            with self.subTest(path=path[:30]):
+                self.run_(*self.correct, "--path", path, stdin="Now black tea.", code=1)
+                self.assertEqual(self.dump(), dump)
+                self.assertEqual(self.tree(), tree)
+
+    def test_failure_after_saving_is_exit_3(self):
+        with self.loaded() as memdb:
+            memdb.targets = mock.Mock(side_effect=OSError(5, "Input/output error"))
+            memdb.run("add", "--kind", "fact", "--label", "L", "--source", "s", stdin="x", code=3)
+        self.assertIn("saved", self.err)
+        self.assertEqual(self.sql("SELECT count(*) FROM memories"), [(1,)])
 
     def test_empty_store_file_left_by_a_crash(self):
         self.standard()
@@ -722,8 +1011,9 @@ class Dedup(Case):
             shutil.rmtree(path, ignore_errors=True)
             path.mkdir(parents=True)
         self.state.rmdir()
-        self.write("Knowledge/Preferences/a.md", page(body=one, valid_from="2027-01-01"))
-        self.write("Knowledge/Preferences/b.md", page(body=two, **{"valid_from": "2027-01-01", **second}))
+        same = {"title": "T", "valid_from": "2027-01-01", "tags": "\n  - x"}
+        self.write("Knowledge/Preferences/a.md", page(body=one, id="a", created="2027-01-01", **same))
+        self.write("Knowledge/Preferences/b.md", page(body=two, **{"id": "b", "updated": "2027-01-02", **same, **second}))
         self.run_("migrate")
         self.run_("dedup")
         live, = self.sql("SELECT count(*) FROM memories WHERE status = 'live'")[0]
@@ -751,6 +1041,7 @@ class Dedup(Case):
                 ("Keep the area at 10 m2 total.", "Keep the area at 10 m\u00b2 total."),
                 ("Weight limit is 20 kg here.", "Weight limit is 20 lb here."),
                 ("The visit is on 2027-01-02.", "The visit is on 2027-01-03."),
+                ("- tax on every order", "+ tax on every order"),
                 ("- 5 degrees at the window side", "+ 5 degrees at the window side"),
                 ("Result is 2**3**4 for the test", "Result is 234 for the test"),
                 ("The name is __init__ in the file", "The name is init in the file"),
@@ -763,27 +1054,36 @@ class Dedup(Case):
     def test_unrelated_text_is_not_queued(self):
         self.assertEqual(self.pair("Drinks green tea in the morning.", "Bicycle needs a new front tyre."), (2, 0))
 
-    def test_different_scope_subject_or_period_does_not_merge(self):
+    def test_any_other_difference_is_queued(self):
         text = "Always confirm before sending."
-        for change in ({"scope": "other"}, {"subject_id": "someone"}, {"valid_from": "2027-02-01"},
-                       {"valid_to": "2027-02-01"}):
+        for change in ({"scope": "other"}, {"subject_id": "someone"}, {"valid_from": "2027-02-01"}, {"title": "U"},
+                       {"valid_to": "2027-02-01"}, {"type": "decision"}, {"exception": "Sunday"}, {"tags": "\n  - y"},
+                       {"confidence": 0.5}, {"status": "active"}):
             with self.subTest(change=change):
-                self.assertEqual(self.pair(text, text, **change)[0], 2)
-        self.assertEqual(self.pair(text, text, type="decision"), (2, 0))
+                self.assertEqual(self.pair(text, text, **change), (2, 1))
+
+    def test_same_answer_about_two_people_is_queued(self):
+        self.add("No", "Does Ann eat fish")
+        self.add("No", "Does Bob eat fish")
+        self.run_("dedup")
+        self.assertIn("merged=0 superseded=0 queued=1", self.out)
 
     def test_winner_order(self):
         text = "Always confirm before sending."
-        self.write("Knowledge/Preferences/a.md", page("disputed", text, confidence=1.0))
-        self.write("Knowledge/Preferences/b.md", page(body=text, confidence=0.5))
-        self.write("Knowledge/Preferences/c.md", page(body=text, confidence=0.8))
-        self.write("Knowledge/Preferences/d.md", page(body=text, confidence=0.8))
+        for name in "ab":
+            self.write("Knowledge/Preferences/%s.md" % name, page("disputed", text, title="T"))
         self.run_("migrate")
+        self.run_("queue", "settle", 2, "--confirm", "--reason", "checked")
+        for confidence in (0.5, 0.8):
+            self.add(text + "\n" * int(confidence * 10), "T", "fact", "--confidence", confidence)
+        self.add(text, "T", "fact", "--confidence", 0.8)
         self.run_("dedup")
-        self.assertIn("scanned=4 merged=1 superseded=3 queued=0 errors=0", self.out)
+        self.assertIn("scanned=5 merged=2 superseded=3 queued=1 errors=0", self.out)
         self.assertEqual(self.sql("SELECT id, status, superseded_by FROM memories"),
-                         [(1, "superseded", 3), (2, "superseded", 3), (3, "live", None), (4, "superseded", 3)])
+                         [(1, "superseded", 2), (2, "live", None), (3, "superseded", 4), (4, "live", None),
+                          (5, "superseded", 4)])
         # The merged-away held record no longer waits for a decision.
-        self.assertEqual(self.sql("SELECT state FROM queue"), [("settled",)])
+        self.assertEqual(self.sql("SELECT state FROM queue WHERE kind = 'held'"), [("settled",), ("settled",)])
 
     def test_second_run_changes_nothing(self):
         self.standard()
@@ -950,7 +1250,7 @@ class Schedule(Case):
         index = self.workspace / "MEMORY.md"
         index.unlink()
         index.write_text("my edit")
-        self.run_("dedup", "--scheduled", now="2027-03-10T04:30:00+09:00", code=1)
+        self.run_("dedup", "--scheduled", now="2027-03-10T04:30:00+09:00", code=3)
         index.unlink()
         self.run_("dedup", "--scheduled", now="2027-03-10T05:10:00+09:00")
         self.assertIn("scanned=", self.out)
@@ -962,6 +1262,47 @@ class Schedule(Case):
         self.run_("dedup", "--scheduled", now="2027-03-10T05:10:00+09:00")
         self.assertTrue((self.state / "current/1.md").exists())
 
+    def test_recovery_waits_for_maintenance_and_the_lock(self):
+        self.run_("dedup", "--scheduled", now="2027-03-10T04:30:00+09:00")
+        (self.state / "generation").write_text("0")
+        view = self.state / "current/1.md"
+        view.unlink()
+        self.set_jobs([("PAIOS Daily Maintenance", {"runningAtMs": 1804622940000})])
+        self.run_("dedup", "--scheduled", now="2027-03-10T05:10:00+09:00")
+        self.assertIn("deferred", self.out)
+        self.set_jobs([("PAIOS Daily Maintenance", {})])
+        with open(self.state / "lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.run_("dedup", "--scheduled", now="2027-03-10T05:10:00+09:00")
+        self.assertIn("deferred", self.out)
+        self.assertFalse(view.exists())
+
+    def test_clock_reaching_the_brief_rolls_back(self):
+        self.add("x", "A label", "fact", "--confidence", 0.5)
+        for stale in (False, True):
+            if stale:  # the 05:10 recovery branch
+                (self.state / "last-dedup").write_text("2027-03-10")
+                (self.state / "generation").write_text("0")
+                (self.state / "current/2.md").unlink()
+            # Without times: the rolled-back transaction touches the state dir.
+            files = lambda: {path: digest for path, (_, digest) in self.tree().items()}
+            dump, tree = self.dump(), files()
+            for late_from in range(1, 9):
+                with self.loaded() as memdb:
+                    calls = []
+
+                    def now():
+                        calls.append(1)
+                        clock = "05:55:02" if len(calls) > late_from else "05:54:59"
+                        return memdb.datetime.fromisoformat("2027-03-10T%s+09:00" % clock)
+                    memdb.now = now
+                    memdb.run("dedup", "--scheduled")
+                if "morning brief" not in self.out:
+                    break
+                self.assertEqual((self.dump(), files()), (dump, tree))
+            # At least the first check, the one under the lock and the one before the commit.
+            self.assertGreaterEqual(late_from, 3)
+
     def test_running_maintenance_defers(self):
         now = 1804620600000  # 2027-03-10T04:30:00+09:00
         for name, state, expected in (
@@ -969,6 +1310,10 @@ class Schedule(Case):
                 ("PAIOS Weekly Maintenance", {"queuedAtMs": now - 60000}, "deferred"),
                 ("PAIOS Weekly Maintenance", {"runningAtMs": now - 7200000}, "deferred"),
                 ("PAIOS Weekly Maintenance", {"runningAtMs": now - 7200001}, "ran"),
+                ("PAIOS Weekly Maintenance", {"runningAtMs": now + 60000}, "deferred"),
+                ("PAIOS Weekly Maintenance", {"runningAtMs": now + 60001}, "deferred"),
+                *(("PAIOS Weekly Maintenance", {"queuedAtMs": mark}, "deferred")
+                  for mark in (True, False, 0, -1, None, [], float("nan"), float("inf"))),
                 ("PAIOS Weekly Maintenance", {"lastRunAtMs": now - 60000}, "ran"),
                 ("Some other job", {"runningAtMs": now - 60000}, "ran")):
             with self.subTest(name=name, state=state):
