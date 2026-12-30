@@ -248,3 +248,13 @@ The store is the source; views can always be rebuilt with `memdb render`. To rol
 back: unload the LaunchAgent, restore the edited rule and config files, make the views
 writable again, rebuild the indexes. Imported pages can be rebuilt from `sources`.
 Anything added since cutover is in the store and must be carried over by hand.
+
+## Further notes
+
+- **decided_by coder, 2026-12-30, reversible:** agents that can run shell commands keep
+  their tools. They run as the same macOS user and could already read PAIOS that way, so
+  memdb does not change what they can reach.
+- **decided_by coder, 2026-12-30, reversible:** a chat room gets memory search only if it
+  provably holds just the owner and the agent. Membership was read from the messaging
+  service: seven rooms qualify, four shared rooms get none. Rooms that could not be
+  verified: none. The check is repeated at cutover. Names are in the private runbook.
