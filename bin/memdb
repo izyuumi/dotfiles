@@ -253,7 +253,7 @@ def scalar(value):
 
 KEY = re.compile(r"""(["']?)(\w[\w .-]*?)\1[ \t]*:(?=\s)""")
 # A status somewhere below the top level: whose status it is cannot be told.
-DEEPER = re.compile(r"""(?im)(?:^[ \t]+(?:- +)?|[{,][ \t]*)["']?(?:epistemic[ _-])?status["']?[ \t]*:""")
+DEEPER = re.compile(r"""(?im)(?:^(?:[ \t]|-[ \t])+|[{,][ \t]*)["']?(?:epistemic[ _-])?status["']?[ \t]*:""")
 DOUBT = re.compile(r"(?i)(?<![a-z])(?:unverified|disputed)(?![a-z])")
 LIVE = ("", "current", "active", "accepted", "confirmed")
 KNOWN = ("", "explicit", "explicit_and_repeated", "observed", "reported_and_observed", "inferred", "third_party",
@@ -364,6 +364,8 @@ def trigrams(text):
     return {text[i:i + 3] for i in range(max(1, len(text) - 2))}
 
 
+LABEL = (r"(?i)(?:(?<![a-z0-9])(?:password|passwd|passphrase|(?:api|access|secret)[_ -]?key|secret"
+         r"|(?:\w+[_-])?token)|パスワード)[\"']?\s*[:=]\s*[\"'`]?(?!https?:|1password|[$<{\[])")
 JA = "\u3005\u3006\u3040-\u30ff\u4e00-\u9fff"
 RULES = [
     ("private-key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY|AGE-SECRET-KEY-1"),
@@ -375,9 +377,14 @@ RULES = [
               r"|eyJ[\w-]{5,}\.eyJ[\w-]{5,}\.[\w-]{5,}"
               r"|(?:[Bb]earer|BEARER)[ \t]+[A-Za-z0-9._~+/-]{20,})"),
     ("token", r"(?i)[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"),
-    ("token", r"(?i)(?:(?<![a-z0-9])(?:password|passwd|passphrase|(?:api|access|secret)[_ -]?key|secret"
-              r"|(?:\w+[_-])?token)|パスワード)[\"']?\s*[:=]\s*[\"'`]?(?!https?:|1password|[$<{\[])"
-              r"(?=\S*\d)(?=\S*[a-z])[^\s\"'`,;|)]{8,}"),
+    ("token", LABEL + r"(?=\S*\d)(?=\S*[a-z])[^\s\"'`,;|)]{8,}"),
+    # Letters only is a key too if it is longer than words are.
+    ("token", LABEL + r"[a-z+/=]{24,}(?![\w-])"),
+    # A full US address: number, street, then state and ZIP close by.
+    ("address", r"(?<![\w.-])\d{1,6}[A-Z]?(?: [NSEW]\.?)?(?: [A-Z0-9][\w.'-]*){1,5} "
+                r"(?i:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|place|pl|way|terrace|ter"
+                r"|parkway|pkwy|highway|hwy|circle|cir|square|sq)\b[\s\S]{0,80}?"
+                r"\b(?:[A-Z]{2}|[A-Z][a-z]+(?: [A-Z][a-z]+)?),? +\d{5}(?:-\d{4})?(?![\w-])"),
 ]
 RULES = [(name, re.compile(pattern)) for name, pattern in RULES]
 # Only the groupings and prefixes that issuers use, so timestamps, IDs and floats are not candidates.
@@ -525,10 +532,12 @@ def stage(staged, data, mode):
     return name
 
 
-def write_mark(name, data):
+def write_mark(name, data, check=lambda: None):
     """Replace a small file of memdb's own in the state dir."""
     with folder_of("state:staging/x", create=True) as (staged, _), folder_of("state:" + name) as (folder, _):
-        os.replace(stage(staged, data, 0o600), name, src_dir_fd=staged, dst_dir_fd=folder)
+        part = stage(staged, data, 0o600)
+        check()  # writing to disk can take long, for example if the Mac slept
+        os.replace(part, name, src_dir_fd=staged, dst_dir_fd=folder)
 
 
 def rescue(staged, name):
@@ -538,7 +547,7 @@ def rescue(staged, name):
     return "rescued/%s in the state dir" % kept
 
 
-def exchange(staged, key, data, expected):
+def exchange(staged, key, data, expected, check):
     """Publish `data` at `key`, or remove the file if None. What that displaces is deleted only if it is `expected`."""
     with folder_of(key, create=data is not None) as (folder, name):
         # A "swap-" file may be somebody's edit, so an interrupted run leaves it for tidy() to check. Its name says
@@ -547,7 +556,9 @@ def exchange(staged, key, data, expected):
         if data is None:
             move(folder, name, staged, mine, RENAME_EXCL)
         else:
-            os.rename(stage(staged, data, 0o400), mine, src_dir_fd=staged, dst_dir_fd=staged)
+            part = stage(staged, data, 0o400)
+            check()  # as in write_mark
+            os.rename(part, mine, src_dir_fd=staged, dst_dir_fd=staged)
             try:
                 move(staged, mine, folder, name, RENAME_EXCL if expected is None else RENAME_SWAP)
             except OSError:
@@ -949,7 +960,7 @@ def publish(db, wanted, check=lambda: None):
                 continue  # the page it would point at is not there; the old page stays
             check()
             try:
-                exchange(staged, key, data, disk)
+                exchange(staged, key, data, disk, check)
                 (gone if data is None else done).append((key,) if data is None else (target, key))
             except (Fail, OSError) as error:
                 problems.append((key, reason(error)))
@@ -972,7 +983,7 @@ def publish_all(db, check=lambda: None):
     problems = publish(db, targets(db), check)
     problems += publish(db, {REVIEW: (None, review_page(db, problems))}, check)
     if not problems and is_stale(db):
-        write_mark("generation", generation(db))
+        write_mark("generation", generation(db), check)
     for path, why in () if quiet else problems:
         print("memdb: not published: %s: %s" % (safe(path.split(":", 1)[1]), why), file=sys.stderr)
     if problems:
@@ -1002,7 +1013,8 @@ def cmd_get(args):
             end = value
             while record(db, end)["superseded_by"]:
                 end = record(db, end)["superseded_by"]
-            value = "%d (current: %d)" % (value, end)
+            status = record(db, end)["status"]
+            value = "%d (%s: %d)" % (value, {"live": "current", "superseded": "retired"}.get(status, status), end)
         elif name == "context" and value:
             value = json.dumps(value, ensure_ascii=False)
         if value not in (None, ""):
@@ -1146,13 +1158,14 @@ def dedup(db):
     rows = db.execute("SELECT * FROM memories WHERE status != 'superseded' ORDER BY id").fetchall()
     groups = {}
     for row in rows:
+        # Only a subject or the page's own ID can tell two people or things apart. Without either, nothing merges.
+        about = row["subject"] or row["origin_id"] or row["id"]
         # Without a date, two sources may be telling of two events.
         source = "" if re.match(r"\d{4}-\d\d-\d\d", row["effective"]) else row["source"]
         front = sorted(raw.replace("\r", "") for key, raw in read_front(row["text"])[0]
                        if key not in ("id", "created", "updated"))
         groups.setdefault((*(row[name] for name in ("label", "kind", "subject", "scope", "effective", "context")),
-                           # Without a subject, only the page's own ID can tell two people or things apart.
-                           source, "" if row["subject"] else row["origin_id"], *front, normalise(body_of(row["text"]))), []).append(row)
+                           source, about, *front, normalise(body_of(row["text"]))), []).append(row)
     merged = superseded = queued = 0
     left = []
     for group in groups.values():
@@ -1241,7 +1254,7 @@ def cmd_dedup(args):
                 problems = publish_all(db, check)
                 if args.scheduled and not finished and not problems:
                     check()
-                    write_mark("last-dedup", today.encode())
+                    write_mark("last-dedup", today.encode(), check)
                 result += "" if finished else " errors=%d" % len(problems)
                 print(today, result)
                 return 3 if problems else 0

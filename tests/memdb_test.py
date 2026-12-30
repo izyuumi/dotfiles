@@ -317,6 +317,8 @@ class Import(Case):
             "held gap": front("epistemic_status: |", "", "  disputed"),
             "held uneven": front("  type: entity", "status: disputed"),
             "held nested": front("review:", "  status: disputed"),
+            "held flat list": front("reviews:", "- status: disputed", "  by: peer"),
+            "held flat list later": front("reviews:", "- by: peer", "-  epistemic_status: disputed"),
             "held flow": front("review: {status: disputed}"),
             "held whole flow": front("{status: disputed}"),
             "held merge": front("<<: *other"),
@@ -512,13 +514,15 @@ SECRETS = {
     "private-key": ["-----BEGIN " + "OPENSSH PRIVATE KEY-----"],
     "token": ["gh" + "p_" + "a1B2" * 9, "sk-" + "ant-api03-" + "Ab1_" * 8, "AK" + "IA" + "ABCD2345" * 2,
               "xox" + "b-1234567890-abcdefghij", "ey" + "JhbGciOi.ey" + "JzdWIiOi.c2lnbmF0dXJl",
-              "Bearer " + "abcdefghijKLMNOPqrstuv", "password" + ": hunter2hunter2", "https://bob:" + "s3cretpw@example.test/"],
+              "Bearer " + "abcdefghijKLMNOPqrstuv", "password" + ": hunter2hunter2", "https://bob:" + "s3cretpw@example.test/",
+              "api_key" + "=" + "abcdEFGH" * 4, "token" + ": " + "qrstuvwx" * 4, "SERVICE_TOKEN" + "='" + "abcdEFGH" * 4 + "'"],
     "card": ["4111 1111 " + "1111 1111", "4111-1111-" + "1111-1111", "411111" + "1111111111", "3782 822463 " + "10005",
              "４１１１ １１１１ " + "１１１１ １１１１"],
     "address": ["〒100-0000 東京都架空区見本町1-2-3", "架空市例町12番地4 (999-0000)", "〒100-0000\n架空区見本1丁目2番3号",
                 "1-2-3 Sample, Kaku-ku 100-0000", "〒１００−００００ 架空区見本町１−２−３",
                 "見本町1-2-3 without the code", "東京都架空区見本1丁目2番3号", "架空市例町12番地4", "架空区みなと２−３",
-                "架空市例台三丁目", "架空区見本 4-5-6 例ビル", "架空市大字例1234番地", "架空区例町3番5号"],
+                "架空市例台三丁目", "架空区見本 4-5-6 例ビル", "架空市大字例1234番地", "架空区例町3番5号",
+                "123 Sample Street, Exampleton, CA 90000", "Ship to:\n12 N. Old Mill Rd.\nApt 4\nExampleton, New York 10000-1234"],
 }
 LOOKALIKES = [
     "event-5b8f32c758ddf4dfc3cec803ad544228", "message 1786021255167 and 1786021368350 and 1786021700294",
@@ -531,6 +535,7 @@ LOOKALIKES = [
     "架空市バス5番", "架空市営地下鉄3号線", "架空市 国道16号", "架空市は台風10号の影響", "架空市役所 2番窓口",
     "架空市外局番 03-1234-5678", "架空市 NH-106-2", "架空市 注文番号 123-456-78", "架空市 v1.2.3-4", "架空町 10:30-11:30",
     "架空区の会議は1-2時間", "架空市 第3号議案", "架空市 12-25", "架空区の1番目", "架空町3-4日",
+    "token: internationalisation", "secret: some-very-long-hyphenated-name", "5 Star Way of life, see page 12345",
     "bearer of good news", "the bearer tokens expire",
     "2027-01-02T03:04:05.123456+09:00", "snowflake 1234567890123456789", "version 1.2.3-4567",
 ]
@@ -1305,7 +1310,7 @@ class Dedup(Case):
     def test_undated_records_merge_only_within_one_source(self):
         text = "Replaced the front tyre."
         for source, effective in (("ticket 1", ""), ("ticket 2", ""), ("ticket 2", "")):
-            self.run_("add", "--kind", "event", "--label", "Tyre", "--source", source, "--effective", effective,
+            self.run_("add", "--kind", "event", "--label", "Tyre", "--source", source, "--effective", effective, "--subject", "bike",
                       stdin=text + "\n" * len(self.sql("SELECT 1 FROM memories") if self.state.exists() else ()))
         self.run_("dedup")
         self.assertIn("merged=1 superseded=1 queued=1", self.out)
@@ -1356,8 +1361,8 @@ class Dedup(Case):
         self.run_("migrate")
         self.run_("queue", "settle", 2, "--confirm", "--reason", "checked")
         for confidence in (0.5, 0.8):
-            self.add(text + "\n" * int(confidence * 10), "T", "fact", "--confidence", confidence)
-        self.add(text, "T", "fact", "--confidence", 0.8)
+            self.add(text + "\n" * int(confidence * 10), "T", "fact", "--subject", "s", "--confidence", confidence)
+        self.add(text, "T", "fact", "--subject", "s", "--confidence", 0.8)
         self.run_("dedup")
         self.assertIn("scanned=5 merged=2 superseded=3 queued=1 errors=0", self.out)
         self.assertEqual(self.sql("SELECT id, status, superseded_by FROM memories"),
@@ -1379,6 +1384,22 @@ class Dedup(Case):
         self.assertEqual(self.tree(), tree)
         self.run_("verify")
 
+    def test_unknown_subjects_never_merge(self):
+        for name in ("Ann", "Bob"):
+            self.run_("add", "--kind", "fact", "--label", "Fish allergy?", "--source", "intake " + name, "--effective",
+                      "2027-01-01", "--path", "World/%s.md" % name, stdin="No")
+        self.run_("dedup")
+        self.assertIn("merged=0 superseded=0 queued=1", self.out)
+        self.assertNotIn("Superseded", (self.paios / "World/Bob.md").read_text())
+
+    def test_get_names_the_state_at_the_end_of_the_chain(self):
+        for name in "ab":
+            self.write("World/%s.md" % name, page("disputed", title="T", valid_from="2027-01-01"))
+        self.run_("migrate")
+        self.run_("dedup")
+        self.assertIn("superseded_by: 1 (held: 1)", self.run_("get", 2))
+        self.run_("queue", "settle", 1, "--retire", "--reason", "r")
+        self.assertIn("superseded_by: 1 (retired: 1)", self.run_("get", 2))
 
     def test_front_matter_that_differs_is_not_merged(self):
         for name, days in (("a", "allow:\n  - Mon\n\n  - Tue\ndeny:\n  - Fri"), ("b", "allow:\n  - Mon\ndeny:\n  - Fri\n\n  - Tue")):
@@ -1656,6 +1677,38 @@ class Schedule(Case):
                 self.run_("dedup")
                 self.run_("verify")
             self.assertEqual(seen, {"rolled back", "before the first file", "between files"})
+
+    def test_clock_reaching_the_brief_while_writing(self):
+        """The Mac sleeps during the n-th write to staging. That file must not be published."""
+        for nth, target in ((1, "current/2.md"), (2, "generation"), (3, "last-dedup")):
+            with self.subTest(target=target):
+                for folder in (self.state, self.paios, self.workspace):
+                    shutil.rmtree(folder, ignore_errors=True)
+                self.paios.mkdir(parents=True)
+                self.workspace.mkdir(parents=True)
+                self.add("one", "A", "fact")
+                self.add("two", "B", "fact")
+                (self.state / "current/2.md").unlink()
+                (self.state / "generation").write_text("0")
+                with self.loaded() as memdb:
+                    self.at(memdb, "05:54:59")
+                    calls, write = [], memdb.stage
+
+                    def slow(*args):
+                        calls.append(1)
+                        part = write(*args)
+                        if len(calls) == nth:
+                            self.at(memdb, "06:01:00")
+                        return part
+                    memdb.stage = slow
+                    memdb.run("dedup", "--scheduled")
+                self.assertIn("deferred", self.out)
+                self.assertEqual((self.state / "current/2.md").exists(), nth > 1)
+                self.assertEqual((self.state / "generation").read_text() != "0", nth > 2)
+                self.assertFalse((self.state / "last-dedup").exists())
+                self.run_("dedup")
+                self.run_("verify")
+                self.assertEqual(list((self.state / "staging").iterdir()), [])
 
     def test_scheduled_log_names_nothing(self):
         early = "2027-03-10T04:30:00+09:00"
