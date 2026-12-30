@@ -1394,10 +1394,30 @@ def cmd_queue_list(args):
     db = connect()
     items = db.execute("SELECT * FROM queue WHERE state = 'open' ORDER BY id").fetchall()
     for item in items[:args.limit]:
-        print("%d %s: %s" % (item["id"], item["kind"],
-                             " / ".join(titled(record(db, i)) for i in (item["a"], item["b"]) if i)))
+        print("item %d (%s): %s" % (item["id"], item["kind"], " / ".join(
+            "memory " + titled(record(db, i)) for i in (item["a"], item["b"]) if i)))
     print("%d of %d open items" % (min(args.limit, len(items)), len(items)), file=sys.stderr)
     return 0
+
+
+def item_hint(db, args, decision):
+    """The open items that hold memory args.item, and the command for them, or an empty string."""
+    # Do not name an item of the owner to someone who cannot decide it, or to hand it over again.
+    items = db.execute(
+        "SELECT id, kind FROM queue WHERE ? IN (a, b) AND (state = 'open' OR state = 'owner' AND ?) ORDER BY id",
+        (args.item, args.actor != "nightly" and decision != "owner")).fetchall()
+    if not items:
+        return ""
+    kinds = {"confirm": "held", "retire": "held", "keep-both": "conflict"}
+    unfit = any(item["kind"] != kinds.get(decision, item["kind"]) for item in items)
+    how = "DECISION" if unfit else "--supersede LOSER --by WINNER" if decision == "supersede" else "--" + decision
+    # Values the caller passed are not repeated: they could be private data passed by mistake.
+    how += {"owner": "", "nightly": " --actor nightly"}.get(args.actor, " --actor ...")
+    if unfit:
+        how += " (--%s is for %s)" % (decision, "conflicts" if decision == "keep-both" else "held records")
+    return " a memory ID%%s. Open item%s for memory %d: %s. Run: memdb queue settle %s --reason ... %s" % (
+        "s" if len(items) > 1 else "", args.item, ", ".join("item %d" % item["id"] for item in items),
+        items[0]["id"] if len(items) == 1 else "ITEM", how)
 
 
 def cmd_queue_settle(args):
@@ -1413,9 +1433,12 @@ def cmd_queue_settle(args):
         with transaction(db):
             item = db.execute("SELECT * FROM queue WHERE id = ?", (args.item,)).fetchone()
             if not item or item["state"] == "settled":
-                raise Fail("no open item %d" % args.item)
+                hint = item_hint(db, args, decision)
+                raise Fail("%d is%s" % (args.item, hint % ", not a queue item") if hint else "no open item %d" % args.item)
             if item["state"] == "owner" and (args.actor == "nightly" or decision == "owner"):
-                raise Fail("item %d is waiting for the owner" % args.item)
+                hint = item_hint(db, args, decision)
+                raise Fail("item %d is waiting for the owner" % args.item
+                           + (". %d is also%s" % (args.item, hint % "") if hint else ""))
             if any(i and record(db, i)["status"] == "superseded" for i in (item["a"], item["b"])):
                 raise Fail("a record of item %d is already superseded" % args.item)
             if decision in ("confirm", "retire") and item["kind"] != "held":
@@ -1524,6 +1547,9 @@ class Parser(argparse.ArgumentParser):
         if not re.fullmatch(r"(the following arguments are|one of the arguments) .*"
                             r"|argument [\w/-]+: not allowed with argument [\w/-]+", message):
             message = "bad arguments"
+        if "required: " in message and "--reason" in message:
+            message += ('. Example: memdb queue settle ITEM --confirm --reason "one line why" --actor nightly'
+                        " (ITEM is the item number from memdb queue list, not a memory ID)")
         raise Fail("%s; see %s --help" % (message, self.prog), 2)
 
 
