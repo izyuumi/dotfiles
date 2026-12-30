@@ -321,6 +321,17 @@ def spread(text, name):
     return any(key == name and "\n" in raw.strip() for key, raw in read_front(text)[0])
 
 
+def distinct(value):
+    """A subject or ID that can tell one person or thing from another, or "" if it is blank or only punctuation."""
+    return value.strip() if value and re.search(r"[^\W_]", value) else ""
+
+
+def named(text, name):
+    """A subject or ID from the front matter, or "" if it is missing, blank or not a plain value on one line."""
+    value = distinct(front_matter(text).get(name))
+    return "" if spread(text, name) or re.match(r"[>|\[{&*!]", value) else value
+
+
 def stated(text):
     """The record state a page's own front matter asks for. Anything not understood is held."""
     status = front_matter(text).get("status", "").lower()
@@ -365,7 +376,17 @@ def trigrams(text):
 
 
 LABEL = (r"(?i)(?:(?<![a-z0-9])(?:password|passwd|passphrase|(?:api|access|secret)[_ -]?key|secret"
-         r"|(?:\w+[_-])?token)|パスワード)[\"']?\s*[:=]\s*[\"'`]?(?!https?:|1password|[$<{\[])")
+         r"|token)|パスワード)[\"']?\s*[:=]\s*[\"'`]?(?!https?:|1password|[$<{\[])")
+# A US state and the gap before its ZIP. Codes that are also words count in lower case only after a comma, and ID,
+# which is also "ID 12345", only with a ZIP that Idaho has.
+WORDS = "AL|CO|DE|HI|IN|LA|MA|ME|OH|OK|OR|PA"
+US_STATE = (r"(?:(?:AK|AZ|AR|CA|CT|DC|FL|GA|IL|IA|KS|KY|MD|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|PR|RI|SC|SD|TN|TX|UT|VT"
+            r"|VA|WA|WV|WI|WY|(?-i:" + WORDS + r")|(?<=, )(?:" + WORDS + r")|ID(?=,? +83[2-8]\d\d)"
+            r"|Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|District of Columbia|Florida"
+            r"|Georgia|Hawaii|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts|Michigan"
+            r"|Minnesota|Mississippi|Missouri|Montana|Nebraska|Nevada|New (?:Hampshire|Jersey|Mexico|York)"
+            r"|(?:North|South) (?:Carolina|Dakota)|Ohio|Oklahoma|Oregon|Pennsylvania|Puerto Rico|Rhode Island|Tennessee"
+            r"|Texas|Utah|Vermont|(?:West )?Virginia|Washington|Wisconsin|Wyoming),? +)")
 JA = "\u3005\u3006\u3040-\u30ff\u4e00-\u9fff"
 RULES = [
     ("private-key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY|AGE-SECRET-KEY-1"),
@@ -379,12 +400,11 @@ RULES = [
     ("token", r"(?i)[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"),
     ("token", LABEL + r"(?=\S*\d)(?=\S*[a-z])[^\s\"'`,;|)]{8,}"),
     # Letters only is a key too if it is longer than words are.
-    ("token", LABEL + r"[a-z+/=]{24,}(?![\w-])"),
-    # A full US address: number, street, then state and ZIP close by.
-    ("address", r"(?<![\w.-])\d{1,6}[A-Z]?(?: [NSEW]\.?)?(?: [A-Z0-9][\w.'-]*){1,5} "
-                r"(?i:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|place|pl|way|terrace|ter"
-                r"|parkway|pkwy|highway|hwy|circle|cir|square|sq)\b[\s\S]{0,80}?"
-                r"\b(?:[A-Z]{2}|[A-Z][a-z]+(?: [A-Z][a-z]+)?),? +\d{5}(?:-\d{4})?(?![\w-])"),
+    ("token", LABEL + r"[a-z+/=]{24,}(?![A-Za-z0-9_-])"),
+    # A full US address: number, street, then state and ZIP close by. Case does not matter.
+    ("address", r"(?i)(?<![A-Za-z0-9_.-])\d{1,6}[a-z]?(?: [nsew]\.?)?(?: [a-z0-9][\w.'-]*){1,5} "
+                r"(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|place|pl|way|terrace|ter"
+                r"|parkway|pkwy|highway|hwy|circle|cir|square|sq)\b[\s\S]{0,80}?\b" + US_STATE + r"\d{5}(?:-\d{4})?(?![A-Za-z0-9_-])"),
 ]
 RULES = [(name, re.compile(pattern)) for name, pattern in RULES]
 # Only the groupings and prefixes that issuers use, so timestamps, IDs and floats are not candidates.
@@ -554,14 +574,14 @@ def exchange(staged, key, data, expected, check):
         # which two files it can be if it is not: the one published here before, or the new one.
         mine = "swap-%s-%s-%s" % (expected, None if data is None else sha(data), secrets.token_hex(8))
         if data is None:
+            check()  # nothing may come between this and the move, here and below
             move(folder, name, staged, mine, RENAME_EXCL)
         else:
-            part = stage(staged, data, 0o400)
-            check()  # as in write_mark
-            os.rename(part, mine, src_dir_fd=staged, dst_dir_fd=staged)
+            os.rename(stage(staged, data, 0o400), mine, src_dir_fd=staged, dst_dir_fd=staged)
             try:
+                check()
                 move(staged, mine, folder, name, RENAME_EXCL if expected is None else RENAME_SWAP)
-            except OSError:
+            except (OSError, Blocked):
                 os.unlink(mine, dir_fd=staged)
                 raise
         if displaced(staged, mine) == expected:
@@ -637,9 +657,9 @@ def page_unit(key, data):
         confidence = None
     start = next((fields[k] for k in ("valid_from", "decision_date", "occurred_at", "effective") if fields.get(k)), "")
     return dict(
-        source_key=key, origin_id=fields.get("id") or None, text=text, context="", offset=0, length=len(data),
+        source_key=key, origin_id=named(text, "id") or None, text=text, context="", offset=0, length=len(data),
         kind=fields.get("type") or fields.get("kind") or ("note" if note else PAGE_KINDS[folder]),
-        subject=fields.get("subject_id") or fields.get("id") or "", scope=fields.get("scope", ""),
+        subject=named(text, "subject_id") or named(text, "id"), scope=fields.get("scope", ""),
         label=one_line(fields.get("title") or name[:-3]), confidence=confidence, status=status,
         effective=start + ("/" + fields["valid_to"] if fields.get("valid_to") else ""),
         created=fields.get("created"), updated=fields.get("updated") or fields.get("created"))
@@ -1106,9 +1126,10 @@ def cmd_add(args):
         raise Fail("--effective must be YYYY-MM-DD or YYYY-MM-DD/YYYY-MM-DD")
     if args.confidence is not None and not 0 <= args.confidence <= 1:
         raise Fail("--confidence must be between 0 and 1")
+    given["subject"] = distinct(given["subject"])
     key = check_page_path(args.path) if args.path else None
     hits = ["line %d: %s" % hit for hit in prohibited(text)]
-    origin = front_matter(text).get("id") or None
+    origin = named(text, "id") or None
     hits += ["--%s: %s" % (name, rule) for name, value in {**given, "path": args.path or ""}.items()
              for _, rule in prohibited(value)]
     hits += ["front matter id: " + rule for _, rule in prohibited(origin or "")]
@@ -1159,7 +1180,7 @@ def dedup(db):
     groups = {}
     for row in rows:
         # Only a subject or the page's own ID can tell two people or things apart. Without either, nothing merges.
-        about = row["subject"] or row["origin_id"] or row["id"]
+        about = distinct(row["subject"]) or distinct(row["origin_id"]) or row["id"]
         # Without a date, two sources may be telling of two events.
         source = "" if re.match(r"\d{4}-\d\d-\d\d", row["effective"]) else row["source"]
         front = sorted(raw.replace("\r", "") for key, raw in read_front(row["text"])[0]
@@ -1183,7 +1204,7 @@ def dedup(db):
         if row["status"] == "live":
             kinds.setdefault(row["kind"], []).append((row["id"], trigrams(row["text"])))
             # The same question with another answer, however different the words. Ledger subjects repeat by nature.
-            if row["subject"] and row["kind"] != "correction":
+            if distinct(row["subject"]) and row["kind"] != "correction":
                 questions.setdefault(tuple(row[name] for name in ("kind", "scope", "effective", "subject", "label")),
                                      []).append(row["id"])
     pairs = {pair for same in (*bodies.values(), *questions.values()) for pair in itertools.combinations(same, 2)}

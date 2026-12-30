@@ -174,7 +174,8 @@ Rules only, no model.
   normalising Unicode form, trailing and inner whitespace, `*` and `-` bullets and
   paired bold markers. Without an effective date the source must be equal too: two
   sources may tell of two events. Without a subject the page ID must be equal,
-  and with neither nothing merges.
+  and with neither nothing merges. A blank subject or ID, or one that is not a plain
+  value on one line, counts as missing.
   Indentation, the space after a list marker and blank
   lines between blocks count; several blank lines are one. Lines with code are compared
   as they are, and bodies with code fences must be identical. Words, numbers, signs (`+`
@@ -219,11 +220,11 @@ checks:
 
 The checks also cover the 05:10 run that only repairs views. The clock is read after the
 job state. The checks are repeated after taking the lock and just before the commit,
-which is rolled back if one fails, and then before each file, again
-once it is written to staging, and before the day is marked as done. If one fails there, the store is saved, one line says so, and the next
-run publishes the remaining views. A running mark older than two hours is ignored:
-OpenClaw stops maintenance jobs after one hour, so it was left by a crash, and must not
-stop dedup for good.
+which is rolled back if one fails. They run again before each file, right before the
+step that publishes or removes it, and before the day is marked as done. If one fails
+there, the store is saved, one line says so, and the next run publishes the remaining
+views. A running mark older than two hours is ignored: OpenClaw stops maintenance jobs
+after one hour, so it was left by a crash, and must not stop dedup for good.
 
 Job state is read from OpenClaw's state database, read-only. memdb never writes to
 OpenClaw's tables. Runs missed while the Mac was off are covered by the next one,
