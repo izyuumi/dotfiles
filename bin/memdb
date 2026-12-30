@@ -1,0 +1,1062 @@
+#!/usr/bin/python3 -IB
+"""memdb: the store behind OpenClaw's durable personal memory.
+
+SQLite is the authority; Markdown is rendered from it. The contract is
+docs/designs/openclaw-memdb.md. Standard library only, Python 3.9 or later.
+Body text is read from stdin or files, and appears only in the output of `get`.
+"""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import itertools
+import json
+import os
+import re
+import sqlite3
+import stat
+import sys
+import unicodedata
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(os.environ.get("MEMDB_HOME") or HOME / ".openclaw/memdb")
+STORE = STATE / "memory.sqlite"
+# Views and sources are named "<root>:<relative path>".
+ROOTS = {
+    "state": STATE,
+    "paios": Path(os.environ.get("MEMDB_PAIOS") or HOME / "My vault/PAIOS"),
+    "workspace": Path(os.environ.get("MEMDB_WORKSPACE") or HOME / ".openclaw/workspace"),
+}
+# OpenClaw's state directory, which holds openclaw.sqlite.
+OPENCLAW_STATE = Path(os.environ.get("MEMDB_OPENCLAW_STATE") or HOME / ".openclaw/state")
+
+INDEX = "workspace:MEMORY.md"
+REVIEW = "paios:Runtime/Memory Review.md"
+CORRECTIONS = "paios:Learning/Corrections.md"
+PAGE_KINDS = {
+    "Knowledge/Preferences": "preference",
+    "Knowledge/Entities": "entity",
+    "Knowledge/Decisions": "decision",
+    "Knowledge/Inferences": "inference",
+    "Knowledge/Relationships": "relationship",
+    "Knowledge/Current State": "current_state",
+    "World": "entity",
+}
+JST = timezone(timedelta(hours=9))
+NIGHTLY_LIMIT = 5
+
+# Unrelated records of one kind share boilerplate (table dates, common headings) and score
+# up to about 0.3 in the real ledger, while a one-word change to a sentence scores well above
+# 0.4. 0.35 keeps the first out of the queue and the second in it.
+SIMILAR = 0.35
+
+SCHEMA = """
+BEGIN;
+CREATE TABLE sources (
+  id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, bytes BLOB NOT NULL);
+CREATE TABLE memories (
+  id INTEGER PRIMARY KEY, created TEXT NOT NULL, updated TEXT NOT NULL, effective TEXT NOT NULL,
+  source TEXT NOT NULL, source_key TEXT NOT NULL UNIQUE, origin_id TEXT, kind TEXT NOT NULL,
+  subject TEXT NOT NULL, scope TEXT NOT NULL, label TEXT NOT NULL, text TEXT NOT NULL,
+  context TEXT NOT NULL, confidence REAL,
+  status TEXT NOT NULL CHECK (status IN ('live', 'held', 'superseded')),
+  superseded_by INTEGER REFERENCES memories(id), reason TEXT NOT NULL,
+  source_id INTEGER REFERENCES sources(id), offset INTEGER, length INTEGER,
+  CHECK (superseded_by IS NULL OR status = 'superseded'));
+CREATE TABLE views (
+  path TEXT PRIMARY KEY, record INTEGER REFERENCES memories(id), published TEXT, pending TEXT);
+CREATE TABLE queue (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('held', 'conflict')),
+  a INTEGER NOT NULL REFERENCES memories(id), b INTEGER REFERENCES memories(id),
+  state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'owner', 'settled')),
+  decision TEXT, reason TEXT, actor TEXT, decided TEXT, CHECK (a < b OR b IS NULL));
+CREATE UNIQUE INDEX queue_pair ON queue (a, ifnull(b, 0));
+CREATE TABLE events (
+  id INTEGER PRIMARY KEY, at TEXT NOT NULL, action TEXT NOT NULL,
+  record INTEGER, other INTEGER, actor TEXT NOT NULL, detail TEXT);
+
+CREATE TRIGGER memories_keep BEFORE DELETE ON memories BEGIN SELECT RAISE(ABORT, 'memories are never deleted'); END;
+CREATE TRIGGER sources_keep BEFORE DELETE ON sources BEGIN SELECT RAISE(ABORT, 'sources are never deleted'); END;
+CREATE TRIGGER events_keep BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'events are never deleted'); END;
+CREATE TRIGGER sources_fixed BEFORE UPDATE ON sources BEGIN SELECT RAISE(ABORT, 'sources never change'); END;
+CREATE TRIGGER events_fixed BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'events never change'); END;
+CREATE TRIGGER memories_fixed BEFORE UPDATE OF id, created, effective, source, source_key, origin_id, kind, subject,
+  scope, label, text, context, confidence, source_id, offset, length ON memories
+  BEGIN SELECT RAISE(ABORT, 'a correction is a new record'); END;
+-- INSERT OR REPLACE deletes the old row without firing the delete triggers above.
+CREATE TRIGGER memories_replace BEFORE INSERT ON memories
+  WHEN EXISTS (SELECT 1 FROM memories WHERE id = NEW.id OR source_key = NEW.source_key)
+  BEGIN SELECT RAISE(ABORT, 'record exists'); END;
+CREATE TRIGGER sources_replace BEFORE INSERT ON sources
+  WHEN EXISTS (SELECT 1 FROM sources WHERE id = NEW.id OR path = NEW.path)
+  BEGIN SELECT RAISE(ABORT, 'source exists'); END;
+CREATE TRIGGER events_replace BEFORE INSERT ON events WHEN EXISTS (SELECT 1 FROM events WHERE id = NEW.id)
+  BEGIN SELECT RAISE(ABORT, 'event exists'); END;
+CREATE TRIGGER no_cycle_insert AFTER INSERT ON memories WHEN NEW.superseded_by IS NOT NULL BEGIN
+  SELECT RAISE(ABORT, 'supersession cycle') WHERE NEW.id IN (
+    WITH RECURSIVE chain(id) AS (SELECT NEW.superseded_by UNION
+      SELECT m.superseded_by FROM memories m JOIN chain ON m.id = chain.id WHERE m.superseded_by IS NOT NULL)
+    SELECT id FROM chain); END;
+CREATE TRIGGER no_cycle_update AFTER UPDATE OF superseded_by ON memories WHEN NEW.superseded_by IS NOT NULL BEGIN
+  SELECT RAISE(ABORT, 'supersession cycle') WHERE NEW.id IN (
+    WITH RECURSIVE chain(id) AS (SELECT NEW.superseded_by UNION
+      SELECT m.superseded_by FROM memories m JOIN chain ON m.id = chain.id WHERE m.superseded_by IS NOT NULL)
+    SELECT id FROM chain); END;
+-- The nightly limit counts events, because an item's own actor changes when the owner decides it later.
+CREATE TRIGGER nightly_limit BEFORE UPDATE OF state ON queue
+  WHEN NEW.actor = 'nightly' AND (SELECT count(*) FROM events WHERE action = 'settle' AND actor = 'nightly'
+    AND substr(at, 1, 10) = substr(NEW.decided, 1, 10)) >= %d
+  BEGIN SELECT RAISE(ABORT, 'nightly limit reached for this JST day'); END;
+CREATE TRIGGER queue_event AFTER UPDATE OF state ON queue BEGIN
+  INSERT INTO events (at, action, record, other, actor, detail)
+  VALUES (NEW.decided, 'settle', NEW.a, NEW.b, NEW.actor, NEW.decision); END;
+PRAGMA user_version = 1;
+COMMIT;
+""" % NIGHTLY_LIMIT
+
+
+class Fail(Exception):
+    """An expected refusal. Its text never holds body text or a matched secret."""
+
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+def now():
+    # MEMDB_NOW (ISO 8601 with offset) lets the tests set the clock.
+    fixed = os.environ.get("MEMDB_NOW")
+    return datetime.fromisoformat(fixed).astimezone(JST) if fixed else datetime.now(JST)
+
+
+def stamp():
+    return now().isoformat(timespec="seconds")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+# ---------------------------------------------------------------- store
+
+@contextlib.contextmanager
+def locked(create=False, wait=True):
+    """Hold the writer lock. Only `add` and `migrate` may create the store."""
+    if create:
+        STATE.mkdir(parents=True, exist_ok=True)
+        STATE.chmod(0o700)
+    elif not STORE.exists():
+        raise Fail("there is no store yet; run memdb migrate or memdb add first")
+    with open(STATE / "lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
+
+
+def connect(write=False):
+    if not write and not STORE.exists():
+        raise Fail("there is no store yet; run memdb migrate or memdb add first")
+    db = sqlite3.connect(STORE.absolute().as_uri() + ("" if write else "?mode=ro"), uri=True,
+                         timeout=30, isolation_level=None)
+    return prepare(db)
+
+
+def prepare(db):
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+        db.executescript(SCHEMA)
+    return db
+
+
+@contextlib.contextmanager
+def transaction(db):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+
+def insert(db, table, **values):
+    return db.execute("INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(values), ", ".join("?" * len(values))),
+                      list(values.values())).lastrowid
+
+
+def event(db, action, record=None, other=None, actor="memdb", detail=None):
+    insert(db, "events", at=stamp(), action=action, record=record, other=other, actor=actor, detail=detail)
+
+
+def record(db, ident):
+    row = db.execute("SELECT * FROM memories WHERE id = ?", (ident,)).fetchone()
+    if not row:
+        raise Fail("no record %d" % ident)
+    return row
+
+
+def supersede(db, loser, winner, reason, actor="memdb"):
+    db.execute("UPDATE memories SET status = 'superseded', superseded_by = ?, reason = ?, updated = ? WHERE id = ?",
+               (winner, reason, stamp(), loser))
+    event(db, "supersede", loser, winner, actor)
+    # Nothing is left to decide about a superseded record.
+    db.execute("UPDATE queue SET state = 'settled', decision = 'obsolete', actor = 'memdb', decided = ?"
+               " WHERE state != 'settled' AND ? IN (a, b)", (stamp(), loser))
+
+
+# ---------------------------------------------------------------- text
+
+FRONT = re.compile(r"\A\ufeff?---[ \t]*\r?\n(.*?)^---[ \t]*\r?(?:\n|\Z)", re.S | re.M)
+
+
+def front_matter(text):
+    """Top-level scalar fields. Lists and nested values are left alone; the exact text is kept anyway."""
+    match = FRONT.match(text)
+    fields = {}
+    for key, value in re.findall(r"^([\w-]+):[ \t]*(.*?)[ \t]*\r?$", match.group(1), re.M) if match else ():
+        value = re.sub(r"(?:^|\s+)#.*$", "", value) if value[:1] not in ("'", '"') else value.strip("'\"")
+        fields[key] = "" if value in (">", "|", ">-", "|-", "null", "~") else value
+    return fields
+
+
+def body_of(text):
+    return FRONT.sub("", text, count=1)
+
+
+def normalise(body):
+    """Equal results mean the same statement. NFC, not NFKC, which would turn m² into m2."""
+    if "```" in body or "~~~" in body:
+        return body
+    lines = []
+    for line in unicodedata.normalize("NFC", body).split("\n"):
+        line = " ".join(line.split())
+        # Not next to ASCII words or slashes: 2**3**4 and a/**/b are not bold.
+        line = re.sub(r"(?<![0-9A-Za-z_)*/])\*\*(?=[^\s*])([^*]*[^\s*])\*\*(?![0-9A-Za-z_(*/])", r"\1", line)
+        # "- 5" may be a negative number, so a marker counts as a bullet only before a letter.
+        if re.match(r"[-*+] \w", line) and line[2].isalpha() and not line[2].isnumeric():
+            line = "-" + line[1:]
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def trigrams(text):
+    text = " ".join(unicodedata.normalize("NFC", body_of(text)).casefold().split())
+    return {text[i:i + 3] for i in range(max(1, len(text) - 2))}
+
+
+JA = "\u3005\u3006\u3040-\u30ff\u4e00-\u9fff"
+RULES = [
+    ("private-key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY|AGE-SECRET-KEY-1"),
+    ("token", r"(?<![A-Za-z0-9])(?:"
+              r"sk-(?=[\w-]*\d)[A-Za-z0-9_-]{20,}|[srp]k_live_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{36,}"
+              r"|github_pat_\w{30,}|glpat-[\w-]{20,}|npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}"
+              r"|xox[abeprs]-[A-Za-z0-9-]{10,}|A[KS]IA[0-9A-Z]{16}|AIza[\w-]{35}|ya29\.[\w-]{20,}"
+              r"|tskey-[\w-]{16,}|whsec_[A-Za-z0-9+/]{20,}|\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])"
+              r"|eyJ[\w-]{5,}\.eyJ[\w-]{5,}\.[\w-]{5,}"
+              r"|[Bb]earer (?=[\w.~+/-]*\d)[A-Za-z0-9._~+/-]{20,})"),
+    ("token", r"(?i)[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"),
+    ("token", r"(?i)(?:(?<![a-z0-9])(?:password|passwd|passphrase|(?:api|access|secret)[_ -]?key|secret"
+              r"|(?:\w+[_-])?token)|パスワード)[\"']?\s*[:=]\s*[\"'`]?(?!https?:|1password|[$<{\[])"
+              r"(?=\S*\d)(?=\S*[a-z])[^\s\"'`,;|)]{8,}"),
+]
+RULES = [(name, re.compile(pattern)) for name, pattern in RULES]
+# Only the groupings and prefixes that issuers use, so timestamps, IDs and floats are not candidates.
+CARD = re.compile(r"(?<![0-9A-Za-z_.-])(?:(?:4\d{3}|5[1-5]\d\d|2[2-7]\d\d|35\d\d|6011|6[245]\d\d)([ -]?)\d{4}\1\d{4}\1\d{4}"
+                  r"|3[4-9]\d\d([ -]?)\d{6}\2\d{4,5}|30[0-5]\d([ -]?)\d{6}\3\d{4})(?![0-9A-Za-z_-]|\.\d)")
+POSTCODE = re.compile(r"(?<![0-9A-Za-z_-])\d{3}-\d{4}(?![0-9A-Za-z_-])")
+STREET = re.compile(r"\d+ ?丁目|\d+ ?番地|\d+ ?番 ?\d+|[町村字] ?\d+"
+                    r"|(?<=[%s]) ?\d{1,4}(?:-\d{1,4}){1,3}(?![\d-])"
+                    r"|(?<![\w-])\d{1,3}-\d{1,3}-\d{1,3}(?![\w-])" % JA)
+
+
+def luhn(digits):
+    doubled = (int(d) * (1 + i % 2) for i, d in enumerate(reversed(digits)))
+    return sum(d // 10 + d % 10 for d in doubled) % 10 == 0
+
+
+def prohibited(text):
+    """(line, rule) of everything that must not be stored. Never the value itself."""
+    text = unicodedata.normalize("NFKC", text)
+    text = re.sub(r"(?<=\d)[\u2010-\u2015\u2212\u30fc](?=\d)", "-", text)
+    hits = [(match.start(), name) for name, rule in RULES for match in rule.finditer(text)]
+    hits += [(m.start(), "card") for m in CARD.finditer(text) if luhn(re.sub(r"\D", "", m.group()))]
+    for match in POSTCODE.finditer(text):
+        if STREET.search(text[max(0, match.start() - 100):match.start()]) \
+                or STREET.search(text[match.end():match.end() + 100]):
+            hits.append((match.start(), "address"))
+    return sorted({(text.count("\n", 0, start) + 1, name) for start, name in hits})
+
+
+# ---------------------------------------------------------------- paths
+
+def locate(key):
+    """The file behind a view or source name, refusing symlinks anywhere below its root."""
+    root, rel = key.split(":", 1)
+    path = ROOTS[root]
+    for part in rel.split("/"):
+        path = path / part
+        if path.is_symlink():
+            raise Fail("%s: symlink refused" % rel)
+    return path
+
+
+def digest(path):
+    try:
+        return sha(path.read_bytes())
+    except FileNotFoundError:
+        return None
+
+
+def replace(path, data, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A fixed name, so the leftover of a crash is reused instead of piling up.
+    temporary = path.with_name(".%s.memdb-tmp" % path.name)
+    temporary.unlink(missing_ok=True)
+    try:
+        with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- import
+
+def source_names():
+    """Names of every file to import, in a stable order."""
+    for folder in PAGE_KINDS:
+        directory = locate("paios:" + folder)
+        for name in sorted(os.listdir(directory)) if directory.is_dir() else ():
+            if name.endswith(".md") and name not in ("README.md", "Private Address Book.md") \
+                    and not (folder.endswith("Current State") and re.search(r"Snapshot.*\d{4}-\d\d-\d\d", name)):
+                yield "paios:%s/%s" % (folder, name)
+    if locate(CORRECTIONS).exists():
+        yield CORRECTIONS
+    pending = ["memory"]
+    while pending:
+        folder = pending.pop(0)
+        directory = locate("workspace:" + folder)
+        for name in sorted(os.listdir(directory)) if directory.is_dir() else ():
+            rel = "%s/%s" % (folder, name)
+            if locate("workspace:" + rel).is_dir():
+                pending.append(rel)
+            elif name.endswith(".md") and name != "README.md":
+                yield "workspace:" + rel
+
+
+def one_line(text):
+    return " ".join(text.split())
+
+
+def page_unit(key, data):
+    text = data.decode()
+    fields = front_matter(text)
+    note = key.startswith("workspace:")
+    folder, name = key.split(":", 1)[1].rsplit("/", 1)
+    status = {"disputed": "held", "historical": "held", "unverified": "held", "superseded": "superseded"}.get(
+        fields.get("status", "").lower(), "live")
+    # Imported notes say so in prose; pages say so in their front matter.
+    if status == "live" and (fields.get("epistemic_status") in ("unverified", "disputed")
+                             or note and re.search(r"\bunverified\b", text, re.I)):
+        status = "held"
+    try:
+        confidence = float(fields["confidence"])
+    except (KeyError, ValueError):
+        confidence = None
+    start = next((fields[k] for k in ("valid_from", "decision_date", "occurred_at", "effective") if fields.get(k)), "")
+    return dict(
+        source_key=key, origin_id=fields.get("id") or None, text=text, context="", offset=0, length=len(data),
+        kind=fields.get("type") or fields.get("kind") or ("note" if note else PAGE_KINDS[folder]),
+        subject=fields.get("subject_id") or fields.get("id") or "", scope=fields.get("scope", ""),
+        label=one_line(fields.get("title") or name[:-3]), confidence=confidence, status=status,
+        effective=start + ("/" + fields["valid_to"] if fields.get("valid_to") else ""),
+        created=fields.get("created"), updated=fields.get("updated") or fields.get("created"))
+
+
+def correction_units(data):
+    """One unit per dated row and level-two section, and the numbers of lines that are neither."""
+    lines, offset = [], 0
+    for raw in re.findall(rb"[^\n]*\n|[^\n]+", data):
+        lines.append((offset, raw.decode()))
+        offset += len(raw)
+    is_separator = lambda line: re.match(r"\|[\s:|-]*-[\s:|-]*$", line)
+    spans, stray, context, section = [], [], "", None
+    for index, (offset, line) in enumerate(lines):
+        if line.startswith("## "):
+            section = [offset, line, "", line[3:]]
+            spans.append(section)
+        elif section:
+            section[1] += line
+        # Rows come first: a stray separator may follow one, which must not make it a header.
+        elif re.match(r"\|\s*\d{4}-\d\d-\d\d\b", line):
+            spans.append([offset, line, context, re.split(r"(?<!\\)\|", line)[2] if line.count("|") > 1 else ""])
+        elif line.startswith("|") and index + 1 < len(lines) and is_separator(lines[index + 1][1]) \
+                and not is_separator(line):
+            context = (line + lines[index + 1][1]).strip()
+        elif line.strip() and not line.startswith("# ") and not is_separator(line):
+            stray.append(index + 1)
+    units, seen = [], {}
+    for offset, text, context, label in spans:
+        exact = text.rstrip()
+        # Rows are prepended, so identity is the content plus an occurrence number, never the position.
+        content = sha(exact.encode())
+        seen[content] = seen.get(content, 0) + 1
+        date = re.search(r"\d{4}-\d\d-\d\d", exact.split("\n")[0])
+        label = one_line(label)
+        units.append(dict(
+            source_key="%s#%s:%d" % (CORRECTIONS, content, seen[content]), origin_id=None, text=exact, context=context,
+            offset=offset, length=len(exact.encode()), kind="correction", subject=label, scope="",
+            label=label or "Correction", confidence=None, status="live", effective=date.group() if date else "",
+            created=None, updated=None))
+    return units, stray
+
+
+def units_of(key, data):
+    return correction_units(data)[0] if key == CORRECTIONS else [page_unit(key, data)]
+
+
+def read_sources(db, leave=()):
+    """[(name, bytes, units)] of every source not left out. Lists all problems before anything is written."""
+    if not ROOTS["paios"].is_dir():
+        raise Fail("PAIOS folder not found")
+    stored = {r["path"]: r for r in db.execute("SELECT * FROM sources")}
+    views = {r["path"]: (r["published"], r["pending"]) for r in db.execute("SELECT * FROM views")}
+    files, problems = [], []
+    names = list(source_names())
+    for rel in leave:
+        if "paios:" + rel not in names or "paios:" + rel in stored or "paios:" + rel == CORRECTIONS:
+            raise Fail("--leave must name a page that would be imported")
+    names = [name for name in names if name.split(":", 1)[1] not in leave or not name.startswith("paios:")]
+    if INDEX not in stored and INDEX not in views and locate(INDEX).exists():
+        names.append(INDEX)
+    for key in names:
+        if key in views and key not in stored:
+            continue  # published by `add --path`, not a source
+        data, rel = locate(key).read_bytes(), key.split(":", 1)[1]
+        if key in stored:
+            if sha(data) not in (stored[key]["sha256"], *views.get(key, ())):
+                problems.append("%s: changed since import" % rel)
+            data = stored[key]["bytes"]
+        else:
+            try:
+                text = data.decode()
+            except UnicodeDecodeError:
+                problems.append("%s: not UTF-8" % rel)
+                continue
+            problems += ["%s:%d: %s" % (rel, line, rule) for line, rule in prohibited(text)]
+            if key == CORRECTIONS:
+                problems += ["%s:%d: not a header, row or section" % (rel, line) for line in correction_units(data)[1]]
+        files.append((key, data, [] if key == INDEX else units_of(key, data)))
+    if problems:
+        raise Fail("nothing imported:\n  " + "\n  ".join(problems))
+    return files
+
+
+def import_files(db, files):
+    created = 0
+    for key, data, units in files:
+        if db.execute("SELECT 1 FROM sources WHERE path = ?", (key,)).fetchone():
+            continue
+        source = insert(db, "sources", path=key, sha256=sha(data), bytes=data)
+        event(db, "import", detail=key)
+        ident = None
+        for unit in units:
+            unit = dict(unit, created=unit["created"] or stamp(), updated=unit["updated"] or stamp())
+            ident = insert(db, "memories", source=key, source_id=source,
+                           reason="" if unit["status"] == "live" else "imported as " + unit["status"], **unit)
+            created += 1
+            event(db, "create", ident, detail=unit["status"])
+            if unit["status"] == "held":
+                event(db, "queue", ident, detail="item %d" % insert(db, "queue", kind="held", a=ident))
+        # The original digest, so that the first render is not mistaken for a hand edit.
+        if key != CORRECTIONS and not key.startswith("workspace:memory/"):
+            insert(db, "views", path=key, record=ident, published=sha(data))
+    return created
+
+
+def cmd_migrate(args):
+    if STORE.exists() and STORE.stat().st_size:
+        stored = connect()
+    else:
+        stored = prepare(sqlite3.connect(":memory:", isolation_level=None))
+    files = read_sources(stored, args.leave)
+    counts = {"pages": 0, "corrections": 0, "notes": 0}
+    for key, _, units in files:
+        counts["corrections" if key == CORRECTIONS else "notes" if key.startswith("workspace:") else "pages"] += len(units)
+    total = sum(counts.values())
+    if args.expect is not None and args.expect != total:
+        raise Fail("nothing imported: expected %d records, found %d" % (args.expect, total))
+
+    def load(db):
+        with transaction(db):
+            created = import_files(db, files)
+            states = dict(db.execute("SELECT status, count(*) FROM memories GROUP BY status").fetchall())
+            print("files read: %d" % sum(key != INDEX for key, _, _ in files))
+            print("sources read %d (%s) = records created %d + already stored %d" % (
+                total, ", ".join("%s %d" % c for c in counts.items()), created, total - created))
+            for rel in sorted(set(args.leave)):
+                print("left in place, not imported: %s" % rel)
+            print("records %d = live %d + superseded %d + held %d" % (
+                sum(states.values()), *(states.get(s, 0) for s in ("live", "superseded", "held"))))
+        return db
+
+    if args.dry_run:
+        copy = sqlite3.connect(":memory:", isolation_level=None)
+        stored.backup(copy)
+        load(prepare(copy))
+        print("dry run: nothing written")
+        return 0
+    stored.close()
+    with locked(create=True):
+        return render(load(connect(write=True)))
+
+
+# ---------------------------------------------------------------- views
+
+def titled(row):
+    return "%d — %s" % (row["id"], row["label"])
+
+
+def with_front(owner, row, status, text):
+    """A page at `owner`'s path, keeping the owner's ID and type for existing links."""
+    ident = owner["origin_id"] or "memdb-%d" % owner["id"]
+    plain = lambda value: value if re.fullmatch(r"[A-Za-z_][\w.-]*", value) else json.dumps(value, ensure_ascii=False)
+    return "---\nid: %s\ntype: %s\nstatus: %s\nupdated: %s\nmemdb_id: %d\n---\n\n%s" % (
+        plain(ident), plain(owner["kind"]), status, row["updated"], row["id"], text)
+
+
+def page_text(owner, row):
+    """What `owner`'s path shows when `row` is published there."""
+    exact = owner["id"] == row["id"] and row["source_id"]
+    if row["status"] == "superseded" and not (exact and front_matter(row["text"]).get("status") == "superseded"):
+        return with_front(owner, row, "superseded",
+                          "Retired without a successor. The old text is in `memdb get %d`.\n" % row["id"])
+    if exact or FRONT.match(row["text"]):
+        return row["text"]
+    return with_front(owner, row, "held" if row["status"] == "held" else "current", row["text"])
+
+
+def current_text(row):
+    facts = ["%s: %s" % (name, row[name]) for name in ("kind", "scope", "effective", "confidence") if row[name]]
+    return "# %s\n\nmemdb ID %d (`memdb get %d`). %s\n\n%s%s" % (
+        row["label"], row["id"], row["id"], "; ".join(facts),
+        row["context"] + "\n" if row["context"] else "", body_of(row["text"]).lstrip())
+
+
+def targets(db):
+    """{view name: (record, bytes)} of everything the store wants published, except the review page."""
+    rows = {r["id"]: r for r in db.execute("SELECT * FROM memories ORDER BY id")}
+    live = [r for r in rows.values() if r["status"] == "live"]
+    wanted = {"state:current/%d.md" % r["id"]: (r["id"], current_text(r)) for r in live}
+    wanted[INDEX] = (None, "".join(line + "\n" for line in [
+        "# Memory index: %d live records, rendered by memdb. Do not edit." % len(live),
+        "Look up with `memdb search WORDS`, read in full with `memdb get ID`, save with `memdb add`.",
+        *map(titled, live)]))
+
+    pages = db.execute("SELECT path, record FROM views WHERE path LIKE 'paios:%' AND record IS NOT NULL").fetchall()
+    ends, homes = {}, {}
+    for path, ident in pages:
+        end, steps = ident, 0
+        while rows[end]["superseded_by"]:
+            end, steps = rows[end]["superseded_by"], steps + 1
+        ends[path] = end
+        # A record without a page of its own takes over the page of its nearest predecessor.
+        homes[end] = min(homes.get(end, (steps, ident, path)), (steps, ident, path))
+    for path, ident in pages:
+        owner, row, home = rows[ident], rows[ends[path]], homes[ends[path]][2]
+        if home == path:
+            text = page_text(owner, row)
+        else:
+            text = with_front(owner, owner, "superseded", "Superseded by [[%s]] (memdb ID %d).\n" % (
+                home.split(":", 1)[1][:-3], row["id"]))
+        wanted[path] = (ident, text)
+    wanted = {path: (ident, text.encode()) for path, (ident, text) in wanted.items()}
+    for path, in db.execute("SELECT path FROM views WHERE path LIKE 'state:current/%'"):
+        wanted.setdefault(path, (None, None))
+    return wanted
+
+
+def review_page(db, problems):
+    labels = dict(db.execute("SELECT id, label FROM memories"))
+    owner = ["- Item %d (%s): %s" % (q["id"], q["kind"], " / ".join(
+        "%d — %s" % (i, labels[i]) for i in (q["a"], q["b"]) if i))
+        for q in db.execute("SELECT * FROM queue WHERE state = 'owner' ORDER BY id")]
+    waiting = db.execute("SELECT count(*) FROM queue WHERE state = 'open'").fetchone()[0]
+    return "\n".join([
+        "# Memory Review", "", "Rendered by memdb. Do not edit; decide with `memdb queue settle ITEM`.", "",
+        "## Needs the owner", "", *(owner or ["Nothing."]), "",
+        "Waiting for the nightly review: %d" % waiting, "",
+        "## Views that could not be published", "",
+        *(["- %s: %s" % (path.split(":", 1)[1], why) for path, why in problems] or ["None."]), ""]).encode()
+
+
+def publish(db, wanted):
+    """Bring files in line with `wanted`. Returns [(view, problem)]; a hand-edited file is never touched."""
+    known = {r["path"]: (r["published"], r["pending"]) for r in db.execute("SELECT * FROM views")}
+    writes, settled, gone, problems = [], [], [], []
+    for key, (ident, data) in wanted.items():
+        published, pending = known.get(key, (None, None))
+        try:
+            path = locate(key)
+            disk = digest(path)
+            if disk and disk == pending:
+                published = pending  # an interrupted run got as far as writing this file
+            target = data and sha(data)
+            if disk not in (None, published, target):
+                problems.append((key, "hand-edited; save the change with memdb add, delete the file, run memdb render"
+                                 if published else "a file memdb did not write is in the way"))
+            elif data is None:
+                path.unlink(missing_ok=True)
+                gone.append((key,))
+            elif disk != target:
+                writes.append((key, ident, published, target, path, data, disk))
+            else:
+                if stat.S_IMODE(path.stat().st_mode) != 0o400:
+                    path.chmod(0o400)
+                if known.get(key) != (target, None):
+                    settled.append((key, ident, target, None))
+        except Fail:
+            problems.append((key, "symlink refused"))
+        except OSError as error:
+            problems.append((key, error.strerror))
+    if writes or settled or gone:
+        with transaction(db):
+            # What is about to be published is stored first; see the promotion above.
+            db.executemany("INSERT INTO views (path, record, published, pending) VALUES (?, ?, ?, ?) ON CONFLICT (path)"
+                           " DO UPDATE SET published = excluded.published, pending = excluded.pending",
+                           settled + [w[:4] for w in writes])
+            db.executemany("DELETE FROM views WHERE path = ?", gone)
+    done = []
+    for key, _, _, target, path, data, disk in writes:
+        try:
+            if digest(path) != disk:
+                problems.append((key, "changed while publishing"))
+                continue
+            replace(path, data, 0o400)
+            done.append((target, key))
+        except OSError as error:
+            problems.append((key, error.strerror))
+    if done:
+        with transaction(db):
+            db.executemany("UPDATE views SET published = ?, pending = NULL WHERE path = ?", done)
+    return problems
+
+
+def generation(db):
+    return str(db.execute("SELECT ifnull(max(id), 0) FROM events").fetchone()[0]).encode()
+
+
+def is_stale(db):
+    return digest(STATE / "generation") != sha(generation(db))
+
+
+def publish_all(db):
+    problems = publish(db, targets(db))
+    problems += publish(db, {REVIEW: (None, review_page(db, problems))})
+    if not problems and is_stale(db):
+        replace(STATE / "generation", generation(db), 0o600)
+    for path, why in problems:
+        print("memdb: not published: %s: %s" % (path.split(":", 1)[1], why), file=sys.stderr)
+    return problems
+
+
+def render(db):
+    return 1 if publish_all(db) else 0
+
+
+def cmd_render(args):
+    with locked():
+        return render(connect(write=True))
+
+
+# ---------------------------------------------------------------- get, search, add
+
+def cmd_get(args):
+    db = connect()
+    row = record(db, args.id)
+    for name in ("id", "status", "superseded_by", "label", "kind", "subject", "scope", "effective", "confidence",
+                 "created", "updated", "source", "origin_id", "context", "reason"):
+        value = row[name]
+        if name == "superseded_by" and value:
+            end = value
+            while record(db, end)["superseded_by"]:
+                end = record(db, end)["superseded_by"]
+            value = "%d (current: %d)" % (value, end)
+        elif name == "context" and value:
+            value = json.dumps(value, ensure_ascii=False)
+        if value not in (None, ""):
+            print("%s: %s" % (name, value))
+    print(flush=True)
+    sys.stdout.buffer.write(row["text"].encode())
+    return 0
+
+
+def cmd_search(args):
+    fold = lambda text: unicodedata.normalize("NFKC", text).casefold()
+    words = [fold(word) for word in args.words]
+    # shortcut: reads every row, move to FTS5 trigrams if the store reaches tens of thousands of records
+    rows = connect().execute("SELECT * FROM memories WHERE ? OR status = 'live' ORDER BY id", (args.all,))
+    found = [r for r in rows if all(
+        word in fold("\n".join((r["label"], r["subject"], r["scope"], r["text"]))) for word in words)]
+    for row in found[:args.limit]:
+        state = "" if row["status"] == "live" else " [%s%s]" % (
+            row["status"], " by %d" % row["superseded_by"] if row["superseded_by"] else "")
+        print("%s (%s)%s" % (titled(row), row["kind"], state))
+    if len(found) > args.limit:
+        print("%d more; use --limit" % (len(found) - args.limit), file=sys.stderr)
+    return 0
+
+
+def check_page_path(path):
+    parts = path.split("/")
+    if parts[0] not in ("Knowledge", "World") or len(parts) < 2 or not path.endswith(".md") \
+            or any(p in ("", ".", "..") for p in parts) or re.search(r"[\x00-\x1f\\\[\]|#^:]", path):
+        raise Fail("--path must be a relative .md path under Knowledge/ or World/")
+    return "paios:" + path
+
+
+def claim_page(db, key, old):
+    """True if `key` is free. False if the new record inherits it from `old`. Otherwise refuse."""
+    row = db.execute("SELECT record FROM views WHERE path = ?", (key,)).fetchone()
+    if row:
+        end = row["record"]
+        while end and end != old:
+            end = record(db, end)["superseded_by"]
+        if not end:
+            raise Fail("--path belongs to another record; supersede that record instead")
+        return False
+    if os.path.lexists(locate(key)):
+        raise Fail("--path already exists and was not published by memdb")
+    return True
+
+
+def cmd_add(args):
+    try:
+        text = sys.stdin.buffer.read().decode()
+    except UnicodeDecodeError:
+        raise Fail("the text is not UTF-8")
+    if not text.strip():
+        raise Fail("no text on stdin")
+    given = {name: getattr(args, name) or "" for name in ("kind", "label", "source", "subject", "scope", "effective")}
+    for name, value in given.items():
+        if re.search(r"[\x00-\x1f\x7f\u2028\u2029]", value) or (name in ("kind", "label", "source") and not value.strip()):
+            raise Fail("--%s must be one non-empty line" % name)
+    if not re.fullmatch(r"[\w-]+", args.kind):
+        raise Fail("--kind must be a single word")
+    if args.effective and not re.fullmatch(r"\d{4}-\d\d-\d\d(/\d{4}-\d\d-\d\d)?", args.effective):
+        raise Fail("--effective must be YYYY-MM-DD or YYYY-MM-DD/YYYY-MM-DD")
+    if args.confidence is not None and not 0 <= args.confidence <= 1:
+        raise Fail("--confidence must be between 0 and 1")
+    key = check_page_path(args.path) if args.path else None
+    hits = ["line %d: %s" % hit for hit in prohibited(text)]
+    hits += ["--%s: %s" % (name, rule) for name, value in {**given, "path": args.path or ""}.items()
+             for _, rule in prohibited(value)]
+    if hits:
+        raise Fail("refused, prohibited content:\n  " + "\n  ".join(hits))
+
+    identity = [*given.values(), args.confidence, args.supersedes, args.path, text]
+    source_key = "add:" + sha(json.dumps(identity).encode())
+    with locked(create=True):
+        db = connect(write=True)
+        with transaction(db):
+            row = db.execute("SELECT id FROM memories WHERE source_key = ?", (source_key,)).fetchone()
+            if row:
+                ident = row["id"]
+            else:
+                if args.supersedes is not None:
+                    old = record(db, args.supersedes)
+                    if old["status"] == "superseded":
+                        raise Fail("record %d is already superseded; correct its successor" % old["id"])
+                    # Dedup compares these, so a correction stays about the same thing unless told otherwise.
+                    given["subject"] = given["subject"] or old["subject"]
+                    given["scope"] = given["scope"] or old["scope"]
+                own_page = key and claim_page(db, key, args.supersedes)
+                ident = insert(db, "memories", **given, created=stamp(), updated=stamp(), source_key=source_key,
+                               text=text, context="", confidence=args.confidence, status="live", reason="")
+                event(db, "create", ident, detail="live")
+                if args.supersedes is not None:
+                    supersede(db, args.supersedes, ident, "corrected")
+                if own_page:
+                    insert(db, "views", path=key, record=ident)
+        print(ident, flush=True)
+        return render(db)
+
+
+# ---------------------------------------------------------------- dedup and queue
+
+def dedup(db):
+    rows = db.execute("SELECT * FROM memories WHERE status != 'superseded' ORDER BY id").fetchall()
+    groups = {}
+    for row in rows:
+        groups.setdefault((row["kind"], row["subject"], row["scope"], row["effective"], normalise(body_of(row["text"]))),
+                          []).append(row)
+    merged = superseded = queued = 0
+    losers = set()
+    for group in groups.values():
+        if len(group) > 1:
+            # Newer effective date would come before lower ID, but a group shares one effective period.
+            winner, *rest = sorted(group, key=lambda r: (r["status"] != "live", -(r["confidence"] or 0), r["id"]))
+            merged += 1
+            for loser in rest:
+                supersede(db, loser["id"], winner["id"], "same statement")
+                losers.add(loser["id"])
+                superseded += 1
+    known = {tuple(pair) for pair in db.execute("SELECT a, b FROM queue")}
+    kinds = {}
+    for row in rows:
+        if row["status"] == "live" and row["id"] not in losers:
+            kinds.setdefault(row["kind"], []).append((row["id"], trigrams(row["text"])))
+    for group in kinds.values():
+        for (a, one), (b, two) in itertools.combinations(group, 2):
+            if (a, b) not in known and len(one & two) >= SIMILAR * len(one | two):
+                event(db, "queue", a, b, detail="item %d" % insert(db, "queue", kind="conflict", a=a, b=b))
+                queued += 1
+    return "scanned=%d merged=%d superseded=%d queued=%d" % (len(rows), merged, superseded, queued)
+
+
+def maintenance_state(moment):
+    """Why OpenClaw's jobs block a run, or None."""
+    try:
+        db = sqlite3.connect((OPENCLAW_STATE / "openclaw.sqlite").absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
+        with contextlib.closing(db):
+            jobs = db.execute("SELECT state_json FROM cron_jobs WHERE name LIKE 'PAIOS%Maintenance%'").fetchall()
+        # OpenClaw sets queuedAtMs, then runningAtMs, and removes both at the end. A mark older
+        # than two hours was left behind by a crash.
+        marks = [json.loads(state).get(key) for state, in jobs for key in ("runningAtMs", "queuedAtMs")]
+        running = any(moment.timestamp() * 1000 - mark <= 2 * 3600 * 1000 for mark in marks if mark is not None)
+    except (sqlite3.Error, ValueError, AttributeError, TypeError):
+        return "OpenClaw job state cannot be read"
+    if not jobs:
+        return "no PAIOS maintenance job found in OpenClaw"
+    return "PAIOS maintenance is running" if running else None
+
+
+def cmd_dedup(args):
+    moment = now()
+    today, done = moment.date().isoformat(), STATE / "last-dedup"
+    if args.scheduled:
+        clock = moment.strftime("%H:%M")
+        if "05:55" <= clock <= "06:45":
+            print(today, "skipped: morning brief")
+            return 0
+        if done.exists() and done.read_text() == today:
+            print(today, "skipped: already done today")
+            with locked():
+                db = connect(write=True)
+                return render(db) if is_stale(db) else 0
+        blocked = "monthly maintenance window" if moment.day == 1 and moment.hour < 5 else maintenance_state(moment)
+        if blocked:
+            print(today, "deferred:", blocked)
+            return 0
+    try:
+        # A scheduled run must not wait for the lock into the morning brief.
+        with locked(wait=not args.scheduled):
+            db = connect(write=True)
+            with transaction(db):
+                counts = dedup(db)
+            problems = publish_all(db)
+            print(today, counts, "errors=%d" % len(problems))
+            if args.scheduled and not problems:
+                replace(done, today.encode(), 0o600)
+            return 1 if problems else 0
+    except BlockingIOError:
+        print(today, "deferred: another memdb command is running")
+        return 0
+
+
+def cmd_queue_list(args):
+    db = connect()
+    items = db.execute("SELECT * FROM queue WHERE state = 'open' ORDER BY id").fetchall()
+    for item in items[:args.limit]:
+        print("%d %s: %s" % (item["id"], item["kind"],
+                             " / ".join(titled(record(db, i)) for i in (item["a"], item["b"]) if i)))
+    print("%d of %d open items" % (min(args.limit, len(items)), len(items)), file=sys.stderr)
+    return 0
+
+
+def cmd_queue_settle(args):
+    if (args.supersede is None) != (args.by is None):
+        raise Fail("--supersede LOSER and --by WINNER go together", 2)
+    if not args.reason.strip() or not args.actor.strip():
+        raise Fail("--reason and --actor must not be empty")
+    if prohibited(args.reason) or prohibited(args.actor):
+        raise Fail("--reason or --actor holds prohibited content")
+    decision = args.decision or "supersede"
+    with locked():
+        db = connect(write=True)
+        with transaction(db):
+            item = db.execute("SELECT * FROM queue WHERE id = ?", (args.item,)).fetchone()
+            if not item or item["state"] == "settled":
+                raise Fail("no open item %d" % args.item)
+            if item["state"] == "owner" and (args.actor == "nightly" or decision == "owner"):
+                raise Fail("item %d is waiting for the owner" % args.item)
+            if decision in ("confirm", "retire") and item["kind"] != "held":
+                raise Fail("--%s is for held records" % decision)
+            if decision == "keep-both" and item["kind"] != "conflict":
+                raise Fail("--keep-both is for conflicts")
+            db.execute("UPDATE queue SET state = ?, decision = ?, reason = ?, actor = ?, decided = ? WHERE id = ?",
+                       ("owner" if decision == "owner" else "settled", decision, args.reason, args.actor, stamp(),
+                        args.item))
+            if decision == "supersede":
+                pair = (item["a"], item["b"])
+                if args.supersede not in pair or args.by == args.supersede \
+                        or (item["b"] and args.by not in pair) or record(db, args.by)["status"] != "live":
+                    raise Fail("--supersede and --by must name this item's records, and the winner must be live")
+                supersede(db, args.supersede, args.by, args.reason, args.actor)
+            elif decision in ("confirm", "retire"):
+                db.execute("UPDATE memories SET status = ?, reason = ?, updated = ? WHERE id = ?",
+                           ("live" if decision == "confirm" else "superseded", args.reason, stamp(), item["a"]))
+                event(db, decision, item["a"], actor=args.actor)
+        return render(db)
+
+
+# ---------------------------------------------------------------- verify
+
+def cmd_verify(args):
+    problems = []
+    with locked():
+        db = connect()
+        problems += ["database: " + r[0] for r in db.execute("PRAGMA integrity_check") if r[0] != "ok"]
+        problems += ["database: broken reference in " + r[0] for r in db.execute("PRAGMA foreign_key_check")]
+        for path, mode in ((STATE, 0o700), (STORE, 0o600)):
+            if stat.S_IMODE(path.stat().st_mode) != mode:
+                problems.append("%s: permissions are not %o" % (path.name, mode))
+
+        for source in db.execute("SELECT * FROM sources"):
+            data, rel = source["bytes"], source["path"].split(":", 1)[1]
+            if sha(data) != source["sha256"]:
+                problems.append("%s: snapshot does not match its digest" % rel)
+            stored = {r["source_key"]: r for r in
+                      db.execute("SELECT * FROM memories WHERE source_id = ?", (source["id"],))}
+            for ident, start, length, text in ((r["id"], r["offset"], r["length"], r["text"]) for r in stored.values()):
+                if data[start:start + length] != text.encode():
+                    problems.append("record %d: text does not match its source span" % ident)
+            if source["path"] != INDEX and {u["source_key"] for u in units_of(source["path"], data)} != set(stored):
+                problems.append("%s: ledger does not balance" % rel)
+        problems += ["record %d: held but not queued" % r[0] for r in db.execute(
+            "SELECT id FROM memories WHERE status = 'held' AND id NOT IN (SELECT a FROM queue WHERE state != 'settled')")]
+
+        views = {r["path"]: (r["published"], r["pending"]) for r in db.execute("SELECT * FROM views")}
+        wanted = {key: data and sha(data) for key, (_, data) in targets(db).items()}
+        # The review page also reports problems, so only its published digest is compared.
+        wanted[REVIEW] = views.get(REVIEW, (None,))[0]
+        for key, target in wanted.items():
+            rel = key.split(":", 1)[1]
+            try:
+                path = locate(key)
+                disk = digest(path)
+                if disk is None or disk != target or views.get(key) != (target, None):
+                    problems.append("%s: missing, hand-edited or out of date" % rel)
+                elif stat.S_IMODE(path.stat().st_mode) != 0o400:
+                    problems.append("%s: not read-only" % rel)
+            except (Fail, OSError):
+                problems.append("%s: cannot be read safely" % rel)
+        current = STATE / "current"
+        for name in sorted(os.listdir(current)) if current.is_dir() else ():
+            if "state:current/" + name not in wanted:
+                problems.append("current/%s: not written by memdb" % name)
+        if is_stale(db):
+            problems.append("generation: stale, run memdb render")
+    for problem in problems:
+        print("memdb: " + problem, file=sys.stderr)
+    if not problems:
+        print("ok")
+    return 1 if problems else 0
+
+
+# ---------------------------------------------------------------- command line
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, **kwargs):
+        super().__init__(allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        # argparse repeats bad values, which could be body text passed by mistake.
+        if not re.fullmatch(r"(the following arguments are|one of the arguments) .*"
+                            r"|argument [\w/-]+: not allowed with argument [\w/-]+", message):
+            message = "bad arguments"
+        raise Fail("%s; see %s --help" % (message, self.prog), 2)
+
+
+def limit(text):
+    value = int(text)
+    if value < 1:
+        raise ValueError
+    return value
+
+
+def parse(argv):
+    parser = Parser(prog="memdb", description="OpenClaw's durable personal memory.")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def command(where, name, run, text):
+        sub = where.add_parser(name, help=text, description=text)
+        sub.set_defaults(run=run)
+        return sub
+
+    sub = command(commands, "get", cmd_get, "Print one record: metadata, an empty line, then the exact text.")
+    sub.add_argument("id", type=int)
+    sub = command(commands, "search", cmd_search, "Find live records that contain every word.")
+    sub.add_argument("words", nargs="+")
+    sub.add_argument("--all", action="store_true", help="include held and superseded records")
+    sub.add_argument("--limit", type=limit, default=20)
+    sub = command(commands, "add", cmd_add, "Save the text on stdin as a new record and print its ID.")
+    for name in ("kind", "label", "source"):
+        sub.add_argument("--" + name, required=True)
+    for name in ("subject", "scope"):
+        sub.add_argument("--" + name)
+    sub.add_argument("--effective", help="YYYY-MM-DD, or START/END")
+    sub.add_argument("--confidence", type=float, help="0 to 1")
+    sub.add_argument("--supersedes", type=int, metavar="ID")
+    sub.add_argument("--path", help="also publish as this page, under Knowledge/ or World/ in PAIOS")
+    sub = command(commands, "migrate", cmd_migrate, "Import the Markdown sources.")
+    sub.add_argument("--dry-run", action="store_true", help="report only, write nothing")
+    sub.add_argument("--expect", type=int, metavar="N", help="stop unless exactly N records are read")
+    sub.add_argument("--leave", action="append", default=[], metavar="PATH",
+                     help="leave this PAIOS page where it is, not imported; repeatable")
+    sub = command(commands, "dedup", cmd_dedup, "Merge equal records, queue similar ones, render.")
+    sub.add_argument("--scheduled", action="store_true", help="apply the LaunchAgent's time and maintenance checks")
+    command(commands, "render", cmd_render, "Publish the views again.")
+    command(commands, "verify", cmd_verify, "Check the store and the views.")
+    queue = commands.add_parser("queue", help="Review queue.").add_subparsers(dest="action", required=True)
+    sub = command(queue, "list", cmd_queue_list, "List the oldest open items.")
+    sub.add_argument("--limit", type=limit, default=NIGHTLY_LIMIT)
+    sub = command(queue, "settle", cmd_queue_settle, "Decide one item.")
+    sub.add_argument("item", type=int)
+    sub.add_argument("--reason", required=True)
+    sub.add_argument("--actor", default="owner", help="who decides; 'nightly' is limited to %d a day" % NIGHTLY_LIMIT)
+    sub.add_argument("--by", type=int, metavar="WINNER")
+    choice = sub.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--supersede", type=int, metavar="LOSER")
+    for name in ("keep-both", "confirm", "retire", "owner"):
+        choice.add_argument("--" + name, dest="decision", action="store_const", const=name)
+    return parser.parse_args(argv)
+
+
+def main():
+    os.umask(0o077)
+    try:
+        args = parse(sys.argv[1:])
+        return args.run(args)
+    except Fail as error:
+        print("memdb: %s" % error, file=sys.stderr)
+        return error.code
+    except (sqlite3.Error, OSError) as error:
+        print("memdb: %s: %s" % (type(error).__name__, error), file=sys.stderr)
+    except Exception as error:  # a message could quote the data that caused it
+        trace = error.__traceback__
+        while trace.tb_next:
+            trace = trace.tb_next
+        print("memdb: internal error: %s at line %d" % (type(error).__name__, trace.tb_lineno), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

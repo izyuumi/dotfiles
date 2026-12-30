@@ -1,0 +1,1042 @@
+#!/usr/bin/env python3
+"""End-to-end tests for bin/memdb, run through its command line in a temporary HOME.
+
+All fixtures are invented. Secret-shaped ones are assembled at run time so that secret
+scanners do not flag this file.
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent.parent / "bin"
+MEMDB = BIN / "memdb"
+NOON = "2027-03-10T12:00:00+09:00"
+
+PAGE = """---
+id: preference-tea
+type: preference
+status: current
+title: Green tea
+subject_id: user
+scope: drinks
+confidence: 0.9
+valid_from: 2027-01-05
+created: 2027-01-06
+updated: 2027-01-07
+---
+
+# Green tea
+
+- 朝は緑茶を飲む。 No sugar.
+"""
+
+HEADER = "| Date | Subject | Before | After |\n|---|---|---|---|\n"
+CORRECTIONS = (
+    "# Corrections\n\n" + HEADER
+    + "| 2027-02-03 | Lamp colour | blue | green |\n"
+    # A stray separator directly under a dated row must not turn that row into a header.
+    + "| 2027-02-02 (recovered) | Bus stop | north | south |\n"
+    + "|---|---|---|---|\n"
+    + "| 2027-02-01 12:30 JST | Chair | three | four |\n"
+    + "\n"
+    + "| 2027-02-03 | Lamp colour | blue | green |\n"
+    + "\n## 2027-02-04 — a section\n\nSection body.\n\n- point\n\n## Scope notes\n\nLast words without newline"
+)
+NOTE = "---\nkind: fact\ncreated: 2027-01-09T01:02:03Z\n---\n\nThe spare key is teal.\n\nImported from Elsewhere, unverified.\n"
+
+
+def page(status="current", body="Body.", **fields):
+    fields = {"type": "preference", "status": status, "subject_id": "user", "scope": "test", **fields}
+    front = "".join("%s: %s\n" % item for item in fields.items() if item[1] is not None)
+    return "---\n%s---\n\n%s\n" % (front, body)
+
+
+class Case(unittest.TestCase):
+    maxDiff = None
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="memdb-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.home)
+        self.paios = self.home / "My vault" / "PAIOS"
+        self.workspace = self.home / ".openclaw" / "workspace"
+        self.state = self.home / ".openclaw" / "memdb"
+        self.jobs = self.home / ".openclaw" / "state" / "openclaw.sqlite"
+        self.paios.mkdir(parents=True)
+        self.workspace.mkdir(parents=True)
+
+    # -- helpers
+    def env(self, now=NOON, **extra):
+        return {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "MEMDB_NOW": now, **extra}
+
+    def command(self, *args):
+        return [sys.executable, "-I", "-B", str(MEMDB), *map(str, args)]
+
+    def run_(self, *args, stdin=b"", code=0, now=NOON, **env):
+        if isinstance(stdin, str):
+            stdin = stdin.encode()
+        done = subprocess.run(self.command(*args), input=stdin, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=self.env(now, **env))
+        self.assertEqual(done.returncode, code, (done.stdout + done.stderr).decode())
+        self.assertNotIn(b"Traceback", done.stderr)
+        self.out, self.err = done.stdout.decode(), done.stderr.decode()
+        return self.out
+
+    def write(self, rel, text, root=None):
+        path = (root or self.paios) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text if isinstance(text, bytes) else text.encode())
+        return path
+
+    def add(self, text, label="A label", kind="fact", *args, **kw):
+        out = self.run_("add", "--kind", kind, "--label", label, "--source", "test chat", *args, stdin=text, **kw)
+        return int(out)
+
+    def db(self):
+        db = sqlite3.connect(str(self.state / "memory.sqlite"), isolation_level=None)
+        db.execute("PRAGMA foreign_keys = ON")
+        self.addCleanup(db.close)
+        return db
+
+    def sql(self, query, *args):
+        return self.db().execute(query, args).fetchall()
+
+    def body(self, ident):
+        """Exact stored bytes, as `get` prints them after its header."""
+        done = subprocess.run(self.command("get", ident), stdout=subprocess.PIPE, env=self.env(), check=True)
+        return done.stdout.split(b"\n\n", 1)[1]
+
+    def dump(self):
+        return "\n".join(self.db().iterdump())
+
+    def tree(self):
+        return {
+            str(p.relative_to(self.home)): (p.lstat().st_mtime_ns, p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in sorted(self.home.rglob("*"))
+        }
+
+    def id_of(self, label):
+        return self.sql("SELECT id FROM memories WHERE label = ? ORDER BY id", label)[0][0]
+
+    def standard(self):
+        self.write("Knowledge/Preferences/Green tea.md", PAGE)
+        self.write("Learning/Corrections.md", CORRECTIONS)
+        self.write("memory/sub/note.md", NOTE, self.workspace)
+        self.write("memory/top.md", "# Top note\n\nPlain and checked.\n", self.workspace)
+
+
+class Import(Case):
+    def test_page_round_trip(self):
+        self.write("Knowledge/Preferences/Green tea.md", PAGE)
+        self.run_("migrate")
+        self.assertEqual(self.body(1), PAGE.encode())
+        head = self.run_("get", 1).split("\n\n")[0]
+        for part in ("status: live", "kind: preference", "origin_id: preference-tea", "scope: drinks",
+                     "effective: 2027-01-05", "created: 2027-01-06", "confidence: 0.9", "label: Green tea"):
+            self.assertIn(part, head.splitlines())
+        self.run_("get", 99, code=1)
+
+    def test_reviewed_page_can_be_left_in_place(self):
+        self.standard()
+        shop = self.write("Knowledge/Entities/Shop.md", page(body=SECRETS["address"][0]))
+        before = shop.read_bytes(), shop.stat().st_mode
+        self.run_("migrate", code=1)
+        self.run_("migrate", "--leave", "Knowledge/Entities/Typo.md", code=1)
+        self.run_("migrate", "--leave", "Learning/Corrections.md", code=1)
+        self.assertFalse(self.state.exists())
+        self.run_("migrate", "--leave", "Knowledge/Entities/Shop.md")
+        self.assertIn("left in place, not imported: Knowledge/Entities/Shop.md", self.out)
+        self.assertEqual((shop.read_bytes(), shop.stat().st_mode), before)
+        self.assertEqual(self.sql("SELECT count(*) FROM sources WHERE path LIKE '%Shop%'"), [(0,)])
+        self.run_("verify")
+
+    def test_exact_bytes_survive(self):
+        crlf = PAGE.replace("\n", "\r\n") + "最後\u2028行\r\n\r\n"
+        bare = "\ufeff---\nid: x\n---\nno newline at end 終"
+        self.write("Knowledge/Entities/a.md", crlf)
+        self.write("Knowledge/Entities/b.md", bare)
+        self.run_("migrate")
+        self.assertEqual(self.body(1), crlf.encode())
+        self.assertEqual(self.body(2), bare.encode())
+        self.assertIn("scope: drinks\n", self.run_("get", 1))
+
+    def test_private_permissions(self):
+        self.add("x")
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.state / "memory.sqlite").stat().st_mode), 0o600)
+
+    def test_every_source_and_both_ledgers(self):
+        self.standard()
+        out = self.run_("migrate", "--expect", 9)
+        self.assertIn("files read: 4", out)
+        self.assertIn("sources read 9 (pages 1, corrections 6, notes 2) = records created 9 + already stored 0", out)
+        self.assertIn("records 9 = live 8 + superseded 0 + held 1", out)
+        self.assertEqual(self.sql("SELECT label, status FROM memories WHERE status != 'live'"),
+                         [("note", "held")])
+        self.assertEqual(self.sql("SELECT kind, state FROM queue"), [("held", "open")])
+        self.run_("verify")
+
+    def test_corrections_spans(self):
+        self.standard()
+        self.run_("migrate")
+        rows = self.sql("SELECT text, context, effective FROM memories WHERE label = 'Lamp colour'")
+        self.assertEqual(rows, [("| 2027-02-03 | Lamp colour | blue | green |", HEADER.strip(), "2027-02-03")] * 2)
+        self.assertEqual(len(self.sql("SELECT 1 FROM memories WHERE label IN ('Bus stop', 'Chair')")), 2)
+        sections = self.sql("SELECT text FROM memories WHERE label IN ('2027-02-04 — a section', 'Scope notes')")
+        self.assertEqual(sections[0][0], "## 2027-02-04 — a section\n\nSection body.\n\n- point")
+        self.assertEqual(sections[1][0], "## Scope notes\n\nLast words without newline")
+
+    def test_row_identity_ignores_position(self):
+        self.write("Learning/Corrections.md", CORRECTIONS)
+        self.run_("migrate")
+        first = set(self.sql("SELECT source_key FROM memories"))
+        shutil.rmtree(self.state)
+        (self.workspace / "MEMORY.md").unlink()
+        shutil.rmtree(self.paios / "Runtime")
+        self.write("Learning/Corrections.md",
+                   CORRECTIONS.replace(HEADER, HEADER + "| 2027-02-09 | New | a | b |\n", 1))
+        self.run_("migrate")
+        self.assertEqual(len(set(self.sql("SELECT source_key FROM memories")) - first), 1)
+
+    def test_sources_rebuild_from_snapshot(self):
+        self.standard()
+        self.write("MEMORY.md", "old pointer\n", self.workspace)
+        self.run_("migrate")
+        for rel, expected in (("paios:Knowledge/Preferences/Green tea.md", PAGE),
+                              ("paios:Learning/Corrections.md", CORRECTIONS),
+                              ("workspace:memory/sub/note.md", NOTE),
+                              ("workspace:MEMORY.md", "old pointer\n")):
+            (data, digest), = self.sql("SELECT bytes, sha256 FROM sources WHERE path = ?", rel)
+            self.assertEqual(data, expected.encode())
+            self.assertEqual(digest, hashlib.sha256(expected.encode()).hexdigest())
+        for text, data, start, length in self.sql(
+                "SELECT m.text, s.bytes, m.offset, m.length FROM memories m JOIN sources s ON s.id = m.source_id"):
+            self.assertEqual(data[start:start + length], text.encode())
+
+    def test_ledger_and_notes_are_not_modified(self):
+        self.standard()
+        paths = [self.paios / "Learning/Corrections.md", self.workspace / "memory/sub/note.md"]
+        before = [(p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode) for p in paths]
+        self.run_("migrate")
+        self.assertEqual(before, [(p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode) for p in paths])
+
+    def test_exclusions(self):
+        kept = ["Knowledge/%s/keep.md" % d for d in
+                ("Preferences", "Entities", "Decisions", "Inferences", "Relationships", "Current State")]
+        kept.append("World/keep.md")
+        for rel in kept:
+            self.write(rel, page())
+        for rel in ("Knowledge/README.md", "Knowledge/Preferences/README.md", "Knowledge/Current State/README.md",
+                    "Knowledge/Current State/Daily Snapshot 2027-01-01.md",
+                    "Knowledge/Current State/Bootstrap Snapshot 2027-01-01.md",
+                    "Knowledge/Timelines/x.md", "Knowledge/Sources/x.md", "Knowledge/Syntheses/x.md",
+                    "Knowledge/Concepts/x.md", "Knowledge/Goals/x.md", "Knowledge/Preferences/x.txt",
+                    "World/README.md", "World/Private Address Book.md", "Projects/x.md", "Execution/Logs/x.md",
+                    "Sessions/x.md", "Reports/x.md", "Archive/x.md", "Learning/README.md"):
+            self.write(rel, page())
+        self.write("memory/README.md", "readme", self.workspace)
+        self.run_("migrate")
+        self.assertEqual({p for p, in self.sql("SELECT path FROM sources")}, {"paios:" + rel for rel in kept})
+
+    def test_starting_states(self):
+        for name, status in (("a", "disputed"), ("b", "historical"), ("c", "unverified"), ("d", "superseded"),
+                             ("e", "closed"), ("f", "accepted")):
+            self.write("Knowledge/Entities/%s.md" % name, page(status, title=name))
+        self.write("Knowledge/Entities/g.md", page("current", "The word unverified in prose.", title="g"))
+        out = self.run_("migrate")
+        self.assertIn("records 7 = live 3 + superseded 1 + held 3", out)
+        self.assertEqual("".join(x for x, in self.sql("SELECT label FROM memories WHERE status='held' ORDER BY 1")), "abc")
+        self.assertEqual(self.sql("SELECT count(*) FROM queue"), [(3,)])
+
+    def test_dry_run_writes_nothing(self):
+        self.standard()
+        before = self.tree()
+        dry = self.run_("migrate", "--dry-run")
+        self.assertEqual(self.tree(), before)
+        self.assertIn("records 9 = live 8", dry)
+        self.run_("migrate")
+        before = self.tree()
+        self.assertIn("records created 0 + already stored 9", self.run_("migrate", "--dry-run"))
+        self.assertEqual(self.tree(), before)
+
+    def test_expect_mismatch_writes_nothing(self):
+        self.standard()
+        before = self.tree()
+        self.run_("migrate", "--expect", 8, code=1)
+        self.assertEqual(self.tree(), before)
+
+    def test_rerun_is_a_no_op(self):
+        self.standard()
+        self.run_("migrate")
+        dump, tree = self.dump(), self.tree()
+        self.assertIn("records created 0 + already stored 9", self.run_("migrate"))
+        self.assertEqual(self.dump(), dump)
+        self.assertEqual(self.tree(), tree)
+
+    def test_rerun_after_a_correction_and_an_added_page(self):
+        self.standard()
+        self.run_("migrate")
+        self.add("Now black tea.", "Black tea", "preference", "--supersedes", 1)
+        self.add("New page.", "New", "preference", "--path", "Knowledge/Preferences/New.md")
+        self.assertIn("records created 0 + already stored 9", self.run_("migrate"))
+
+    def test_changed_source_is_an_error(self):
+        self.standard()
+        self.run_("migrate")
+        before = self.dump()
+        self.write("memory/top.md", "changed\n", self.workspace)
+        self.write("Learning/Corrections.md", CORRECTIONS + " more")
+        self.run_("migrate", code=1)
+        self.assertIn("memory/top.md", self.err)
+        self.assertIn("Learning/Corrections.md", self.err)
+        self.assertEqual(self.dump(), before)
+
+    def test_unaccounted_line_aborts(self):
+        for line in ("stray words", "| not dated | x |", "### small heading", "| 2027-1-1 | x |"):
+            with self.subTest(line=line):
+                self.write("Learning/Corrections.md", "# Corrections\n\n" + line + "\n\n" + HEADER)
+                before = self.tree()
+                self.run_("migrate", code=1)
+                self.assertIn("Corrections.md:3", self.err)
+                self.assertNotIn(line, self.err)
+                self.assertEqual(self.tree(), before)
+
+    def test_symlinked_source_is_refused(self):
+        outside = self.write("outside.md", page(), self.home)
+        (self.workspace / "memory").mkdir()
+        (self.workspace / "memory/link.md").symlink_to(outside)
+        self.run_("migrate", code=1)
+        (self.workspace / "memory/link.md").unlink()
+        real = self.home / "elsewhere"
+        real.mkdir()
+        (self.workspace / "memory/dir").symlink_to(real)
+        self.run_("migrate", code=1)
+        (self.workspace / "memory/dir").unlink()
+        self.paios.joinpath("Knowledge").symlink_to(real)
+        self.run_("migrate", code=1)
+        self.assertFalse(self.state.exists())
+
+    def test_environment_overrides(self):
+        other = self.home / "other"
+        self.write("p/World/x.md", page(), other)
+        self.write("w/memory/x.md", "note", other)
+        self.run_("migrate", MEMDB_HOME=str(other / "s"), MEMDB_PAIOS=str(other / "p"), MEMDB_WORKSPACE=str(other / "w"))
+        self.assertIn("records 2 =", self.out)
+        self.assertTrue((other / "s/memory.sqlite").exists())
+        self.assertFalse(self.state.exists())
+
+
+SECRETS = {
+    "private-key": ["-----BEGIN " + "OPENSSH PRIVATE KEY-----"],
+    "token": ["gh" + "p_" + "a1B2" * 9, "sk-" + "ant-api03-" + "Ab1_" * 8, "AK" + "IA" + "ABCD2345" * 2,
+              "xox" + "b-1234567890-abcdefghij", "ey" + "JhbGciOi.ey" + "JzdWIiOi.c2lnbmF0dXJl",
+              "password" + ": hunter2hunter2", "https://bob:" + "s3cretpw@example.test/"],
+    "card": ["4111 1111 " + "1111 1111", "4111-1111-" + "1111-1111", "411111" + "1111111111", "3782 822463 " + "10005",
+             "４１１１ １１１１ " + "１１１１ １１１１"],
+    "address": ["〒100-0000 東京都架空区見本町1-2-3", "架空市例町12番地4 (999-0000)", "〒100-0000\n架空区見本1丁目2番3号",
+                "1-2-3 Sample, Kaku-ku 100-0000", "〒１００−００００ 架空区見本町１−２−３"],
+}
+LOOKALIKES = [
+    "event-5b8f32c758ddf4dfc3cec803ad544228", "message 1786021255167 and 1786021368350 and 1786021700294",
+    "2fdcf580-acb8-45f4-9747-a07010f435da", "00000000-1111-2222-3333-4111111111111111",
+    "sha256 " + "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "4111 1111 1111 1112", "0.4111111111111111", "Kyoto, 東京都港区 and 福岡市", "postal area 100-0000",
+    "phone 03-1234-5678", "見本町1-2-3 without the code", "risk-assessment-of-something-quite-long-2027",
+    "the token: see the vault", "password: kept in 1Password", "Pay with card ending 1111",
+    "2027-01-02T03:04:05.123456+09:00", "snowflake 1234567890123456789", "version 1.2.3-4567",
+]
+
+
+class Refusals(Case):
+    def test_prohibited_text_is_refused_without_echo(self):
+        for rule, values in SECRETS.items():
+            for value in values:
+                with self.subTest(rule=rule, value=value):
+                    self.run_("add", "--kind", "fact", "--label", "L", "--source", "s",
+                              stdin="fine\n" + value, code=1)
+                    self.assertRegex(self.err, r"line [23]: %s" % rule)
+                    for piece in value.split("\n"):
+                        self.assertNotIn(piece, self.out + self.err)
+        self.assertFalse(self.state.exists())
+
+    def test_prohibited_metadata_is_refused(self):
+        self.run_("add", "--kind", "fact", "--label", SECRETS["token"][0], "--source", "s", stdin="x", code=1)
+        self.assertNotIn(SECRETS["token"][0], self.err)
+
+    def test_lookalikes_pass(self):
+        for value in LOOKALIKES:
+            with self.subTest(value=value):
+                self.add(value)
+
+    def test_migrate_lists_every_hit_and_writes_nothing(self):
+        self.standard()
+        self.write("Knowledge/Entities/a.md", page(body="ok\n" + SECRETS["card"][0]))
+        self.write("Learning/Corrections.md", CORRECTIONS + "\n" + SECRETS["token"][0])
+        self.write("memory/b.md", SECRETS["address"][0], self.workspace)
+        before = self.tree()
+        self.run_("migrate", code=1)
+        self.assertIn("Knowledge/Entities/a.md:9: card", self.err)
+        self.assertRegex(self.err, r"Learning/Corrections.md:\d+: token")
+        self.assertIn("memory/b.md:1: address", self.err)
+        self.assertNotIn("1111", self.err)
+        self.assertEqual(self.tree(), before)
+
+    def test_body_as_argument_is_not_echoed(self):
+        self.run_("add", "--kind", "fact", "--label", "L", "--source", "s", "my private words", code=2)
+        self.assertNotIn("private words", self.err)
+
+
+class Guards(Case):
+    def refuse(self, query):
+        with self.assertRaises(sqlite3.DatabaseError, msg=query):
+            self.db().execute(query)
+
+    def test_database_guards(self):
+        self.standard()
+        self.run_("migrate")
+        self.add("later", "Later", "fact", "--supersedes", 1)
+        before = self.dump()
+        for query in (
+                "DELETE FROM memories", "DELETE FROM sources", "DELETE FROM events",
+                "UPDATE memories SET text = 'x' WHERE id = 1",
+                "UPDATE events SET action = 'x'", "UPDATE sources SET bytes = x'00'",
+                "UPDATE memories SET status = 'superseded', superseded_by = 2 WHERE id = 2",
+                "UPDATE memories SET status = 'superseded', superseded_by = 1 WHERE id = 10",
+                "UPDATE memories SET status = 'superseded', superseded_by = 999 WHERE id = 2",
+                "UPDATE memories SET superseded_by = 3 WHERE id = 2",
+                "UPDATE memories SET status = 'maybe' WHERE id = 2",
+                "INSERT OR REPLACE INTO memories SELECT * FROM memories WHERE id = 2",
+                "INSERT OR REPLACE INTO sources SELECT * FROM sources WHERE id = 1",
+                "INSERT OR REPLACE INTO events SELECT * FROM events WHERE id = 1",
+                "UPDATE OR REPLACE memories SET id = 3 WHERE id = 2"):
+            with self.subTest(query=query):
+                self.refuse(query)
+        self.assertEqual(self.dump(), before)
+
+    def test_events_hold_no_body_text(self):
+        self.standard()
+        self.run_("migrate")
+        self.add("unmistakable words")
+        self.assertNotIn("unmistakable", json.dumps(self.sql("SELECT * FROM events")))
+
+
+class AddAndSearch(Case):
+    def test_add_is_idempotent(self):
+        one = self.add("緑茶\r\nが好き")
+        dump, tree = self.dump(), self.tree()
+        self.assertEqual(self.add("緑茶\r\nが好き"), one)
+        self.assertEqual((self.dump(), self.tree()), (dump, tree))
+        self.assertEqual(self.body(one), "緑茶\r\nが好き".encode())
+        self.assertNotEqual(self.add("緑茶が好き"), one)
+
+    def test_add_needs_source_and_text(self):
+        self.run_("add", "--kind", "fact", "--label", "L", stdin="x", code=2)
+        self.run_("add", "--kind", "fact", "--label", "L", "--source", " ", stdin="x", code=1)
+        self.run_("add", "--kind", "fact", "--label", "L", "--source", "s", stdin=" \n", code=1)
+        self.run_("add", "--kind", "fact", "--label", "two\nlines", "--source", "s", stdin="x", code=1)
+        self.run_("add", "--kind", "fact", "--label", "L", "--source", "s", stdin=b"\xff\xfe", code=1)
+        self.assertFalse(self.state.exists())
+
+    def test_supersede_chain(self):
+        a = self.add("one")
+        b = self.add("two", "B", "fact", "--supersedes", a)
+        c = self.add("three", "C", "fact", "--supersedes", b)
+        self.assertIn("superseded_by: %d (current: %d)" % (b, c), self.run_("get", a))
+        self.assertEqual(self.body(a), b"one")
+        # Repeating an old correction still changes nothing.
+        self.assertEqual(self.add("two", "B", "fact", "--supersedes", a), b)
+        self.run_("add", "--kind", "fact", "--label", "D", "--source", "s", "--supersedes", a, stdin="rival", code=1)
+        self.run_("add", "--kind", "fact", "--label", "D", "--source", "s", "--supersedes", 99, stdin="rival", code=1)
+        self.assertEqual(self.sql("SELECT count(*) FROM memories"), [(3,)])
+
+    def test_search(self):
+        a = self.add("朝はほうじ茶を飲む", "Morning drink")
+        b = self.add("Loud CAFÉ near the station", "Cafe")
+        c = self.add("朝は水を飲む", "Water", "fact", "--supersedes", a)
+        self.assertEqual(self.run_("search", "飲む").split(" ")[0], str(c))
+        self.assertEqual(self.run_("search", "café", "STATION").split(" ")[0], str(b))
+        self.assertEqual(self.run_("search", "café", "ほうじ茶"), "")
+        self.assertEqual(self.run_("search", "ほうじ茶"), "")
+        self.assertIn("superseded", self.run_("search", "ほうじ茶", "--all"))
+        self.assertEqual(self.run_("search", "100%"), "")
+        self.assertEqual(len(self.run_("search", "a", "--all", "--limit", 1).splitlines()), 1)
+        self.assertIn("more", self.err)
+
+    def test_read_before_there_is_a_store(self):
+        self.run_("search", "x", code=1)
+        self.run_("get", 1, code=1)
+        self.assertFalse(self.state.exists())
+
+    def test_two_concurrent_adds(self):
+        for round_ in range(3):
+            jobs = [subprocess.Popen(self.command("add", "--kind", "fact", "--label", "L%d" % n, "--source", "s"),
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env())
+                    for n in range(2)]
+            for n, job in enumerate(jobs):
+                job.stdin.write(b"text %d %d" % (round_, n))
+                job.stdin.close()
+            ids = set()
+            for job in jobs:
+                ids.add(int(job.stdout.read()))
+                self.assertEqual(job.wait(), 0, job.stderr.read())
+                job.stdout.close()
+                job.stderr.close()
+            self.assertEqual(len(ids), 2)
+        self.assertEqual(self.sql("SELECT count(*) FROM memories"), [(6,)])
+        self.run_("verify")
+
+
+def mode(path):
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+class Views(Case):
+    tea = "Knowledge/Preferences/Green tea.md"
+
+    def replace(self, path, text):
+        """What an editor does: write a new file over the read-only one."""
+        path.unlink()
+        path.write_text(text, encoding="utf-8")
+
+    def test_first_render(self):
+        self.standard()
+        self.write("MEMORY.md", "old pointer\n", self.workspace)
+        source = self.paios / self.tea
+        mtime = source.stat().st_mtime_ns
+        self.run_("migrate")
+        self.assertEqual(source.read_bytes(), PAGE.encode())
+        self.assertEqual(source.stat().st_mtime_ns, mtime)
+        lines = (self.workspace / "MEMORY.md").read_text().splitlines()
+        self.assertEqual(len(lines), 2 + 8)
+        self.assertEqual(lines[2], "1 — Green tea")
+        self.assertNotIn("9 — note", lines)
+        current = self.state / "current"
+        self.assertEqual({p.name for p in current.iterdir()}, {"%d.md" % n for n in range(1, 9)})
+        self.assertIn("朝は緑茶を飲む", (current / "1.md").read_text())
+        self.assertIn("| Date | Subject |", (current / "2.md").read_text())
+        review = self.paios / "Runtime/Memory Review.md"
+        self.assertIn("Waiting for the nightly review: 1", review.read_text())
+        for path in (source, review, self.workspace / "MEMORY.md", current / "1.md"):
+            self.assertEqual(mode(path), 0o400)
+            self.assertFalse(path.is_symlink())
+        self.run_("verify")
+
+    def test_successor_takes_over_the_path(self):
+        self.standard()
+        self.run_("migrate")
+        self.add("Now 紅茶 only.", "Black tea", "preference", "--supersedes", 1)
+        text = (self.paios / self.tea).read_text()
+        front, body = text[4:].split("\n---\n", 1)
+        self.assertEqual(front.splitlines(), ["id: preference-tea", "type: preference", "status: current",
+                                              "updated: 2027-03-10T12:00:00+09:00", "memdb_id: 10"])
+        self.assertEqual(body, "\nNow 紅茶 only.")
+        self.assertFalse((self.state / "current/1.md").exists())
+        self.assertIn("10 — Black tea", (self.workspace / "MEMORY.md").read_text())
+        successor = page(body="With its own front matter.")
+        self.add(successor, "Third", "preference", "--supersedes", 10)
+        self.assertEqual((self.paios / self.tea).read_text(), successor)
+        self.run_("verify")
+
+    def test_redirect_follows_the_chain(self):
+        self.write("Knowledge/Entities/a.md", page(id="entity-a", type="entity", title="A", body="first"))
+        self.write("Knowledge/Entities/b.md", page(id="entity-b", type="entity", title="B", body="second thing"))
+        self.run_("migrate")
+        self.add("merged", "M", "entity", "--supersedes", 1, "--path", "Knowledge/Entities/M.md")
+        self.add("merged again", "N", "entity", "--supersedes", 3)
+        text = (self.paios / "Knowledge/Entities/a.md").read_text()
+        for part in ("id: entity-a", "type: entity", "status: superseded", "[[Knowledge/Entities/M]]", "memdb ID 4"):
+            self.assertIn(part, text)
+        self.assertIn("merged again", (self.paios / "Knowledge/Entities/M.md").read_text())
+        self.assertEqual((self.paios / "Knowledge/Entities/b.md").read_text().count("second thing"), 1)
+
+    def test_page_already_superseded_keeps_its_bytes(self):
+        source = self.write("Knowledge/Entities/a.md", page("superseded"))
+        before = source.read_bytes()
+        self.run_("migrate")
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual((self.workspace / "MEMORY.md").read_text().count("\n"), 2)
+
+    def test_hand_edit_is_left_alone_and_reported(self):
+        self.standard()
+        self.run_("migrate")
+        self.replace(self.paios / self.tea, "my edit")
+        self.add("Now black tea.", "Black tea", "preference", "--supersedes", 1, code=1)
+        self.assertEqual((self.paios / self.tea).read_text(), "my edit")
+        self.assertIn("Green tea.md", self.err)
+        self.assertNotIn("my edit", self.err)
+        self.assertTrue((self.state / "current/10.md").exists())
+        self.assertIn("10 — Black tea", (self.workspace / "MEMORY.md").read_text())
+        self.assertIn("Green tea.md", (self.paios / "Runtime/Memory Review.md").read_text())
+        self.run_("verify", code=1)
+        self.run_("dedup", code=1)
+        self.assertIn("errors=1", self.out)
+        (self.paios / self.tea).unlink()
+        self.run_("render")
+        self.assertIn("Now black tea.", (self.paios / self.tea).read_text())
+        self.assertNotIn("Green tea.md", (self.paios / "Runtime/Memory Review.md").read_text())
+        self.run_("verify")
+
+    def test_hand_edited_index_and_current_file(self):
+        self.standard()
+        self.run_("migrate")
+        for path in (self.workspace / "MEMORY.md", self.state / "current/1.md", self.paios / "Runtime/Memory Review.md"):
+            with self.subTest(path=path.name):
+                self.replace(path, "my edit")
+                self.run_("render", code=1)
+                self.assertEqual(path.read_text(), "my edit")
+                self.run_("verify", code=1)
+                path.unlink()
+                self.run_("render")
+        self.run_("verify")
+
+    def test_missing_views_are_recreated(self):
+        self.standard()
+        self.run_("migrate")
+        files = lambda: {k: v[1] for k, v in self.tree().items() if not k.endswith(".sqlite")}
+        before, dump = files(), self.dump()
+        shutil.rmtree(self.state / "current")
+        (self.paios / self.tea).unlink()
+        (self.workspace / "MEMORY.md").unlink()
+        self.run_("verify", code=1)
+        self.run_("render")
+        self.assertEqual((files(), self.dump()), (before, dump))
+
+    def test_unregistered_file_is_never_overwritten(self):
+        mine = self.write("Knowledge/Entities/Mine.md", "mine")
+        self.run_("add", "--kind", "fact", "--label", "L", "--source", "s", "--path", "Knowledge/Entities/Mine.md",
+                  stdin="x", code=1)
+        self.assertEqual(mine.read_text(), "mine")
+        self.assertFalse((self.state / "memory.sqlite").exists() and self.sql("SELECT 1 FROM memories"))
+        self.write("MEMORY.md", "never imported", self.workspace)
+        self.add("x", code=1)
+        self.assertEqual((self.workspace / "MEMORY.md").read_text(), "never imported")
+
+    def test_path_owned_by_another_record(self):
+        first = self.add("one", "One", "fact", "--path", "Knowledge/Entities/One.md")
+        self.run_("add", "--kind", "fact", "--label", "L", "--source", "s", "--path", "Knowledge/Entities/One.md",
+                  stdin="two", code=1)
+        self.add("two", "Two", "fact", "--path", "Knowledge/Entities/One.md", "--supersedes", first)
+        self.assertIn("two", (self.paios / "Knowledge/Entities/One.md").read_text())
+
+    def test_unsafe_paths_are_refused(self):
+        outside = self.home / "outside"
+        outside.mkdir()
+        (self.paios / "Knowledge").mkdir()
+        (self.paios / "Knowledge/Link").symlink_to(outside)
+        (self.paios / "Knowledge/File.md").symlink_to(outside / "nothing.md")
+        for path in ("../x.md", "Knowledge/../../x.md", "/etc/x.md", str(self.paios / "Knowledge/x.md"), "Runtime/x.md",
+                     "Knowledge/./x.md", "Knowledge//x.md", "Knowledge", "Knowledge/x", "World\n/x.md",
+                     "Knowledge/Link/x.md", "Knowledge/File.md"):
+            with self.subTest(path=path):
+                self.run_("add", "--kind", "fact", "--label", "L", "--source", "s", "--path", path, stdin="x", code=1)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_parent_replaced_by_symlink_after_import(self):
+        self.standard()
+        self.run_("migrate")
+        outside = self.home / "outside"
+        (self.paios / "Knowledge/Preferences").rename(outside)
+        (self.paios / "Knowledge/Preferences").symlink_to(outside)
+        self.add("Now black tea.", "Black tea", "preference", "--supersedes", 1, code=1)
+        self.assertEqual((outside / "Green tea.md").read_bytes(), PAGE.encode())
+
+    def crash_state(self, path, target):
+        """Store `target` as being published, as a run does just before it writes the file."""
+        self.sql("UPDATE views SET pending = ? WHERE path = ?", hashlib.sha256(target).hexdigest(), path)
+        (self.state / "generation").write_text("0")
+
+    def test_crash_between_file_write_and_digest_commit(self):
+        self.standard()
+        self.run_("migrate")
+        view = self.paios / self.tea
+        half = b"written by the interrupted run"
+        self.crash_state("paios:" + self.tea, half)
+        # Crash before the file was written: old bytes are still there.
+        self.run_("verify", code=1)
+        self.run_("render")
+        self.assertEqual(view.read_bytes(), PAGE.encode())
+        self.run_("verify")
+        # Crash after the file was written, before the digest was committed.
+        self.crash_state("paios:" + self.tea, half)
+        view.unlink()
+        view.write_bytes(half)
+        self.run_("render")
+        self.assertEqual(view.read_bytes(), PAGE.encode())
+        self.run_("verify")
+        # The same bytes without a stored intention are a hand edit.
+        view.unlink()
+        view.write_bytes(half)
+        self.run_("render", code=1)
+        self.assertEqual(view.read_bytes(), half)
+
+    def test_kill_during_publish_recovers(self):
+        self.standard()
+        self.run_("migrate")
+        # A directory that cannot be written stops this view after its digest was stored.
+        folder = self.paios / "Knowledge/Preferences"
+        folder.chmod(0o500)
+        self.addCleanup(folder.chmod, 0o700)
+        self.add("Now black tea.", "Black tea", "preference", "--supersedes", 1, code=1)
+        self.assertEqual((self.paios / self.tea).read_bytes(), PAGE.encode())
+        folder.chmod(0o700)
+        self.run_("render")
+        self.assertIn("Now black tea.", (self.paios / self.tea).read_text())
+        self.run_("verify")
+
+    def test_empty_store_file_left_by_a_crash(self):
+        self.standard()
+        self.write("memory.sqlite", "", self.state)
+        self.run_("migrate", "--dry-run")
+        self.assertEqual((self.state / "memory.sqlite").stat().st_size, 0)
+        self.run_("migrate")
+
+    def test_generation(self):
+        self.add("x")
+        generation = self.state / "generation"
+        good = generation.read_text()
+        generation.write_text("0")
+        self.run_("verify", code=1)
+        self.run_("render")
+        self.assertEqual(generation.read_text(), good)
+
+    def test_verify_finds_a_stray_current_file(self):
+        self.add("x")
+        self.write("current/77.md", "planted", self.state)
+        self.run_("verify", code=1)
+        self.assertIn("77.md", self.err)
+
+
+class Dedup(Case):
+    def pair(self, one, two, **second):
+        """Import two pages as the only records; return how many stay live and how many are queued."""
+        for path in (self.state, self.paios, self.workspace):
+            shutil.rmtree(path, ignore_errors=True)
+            path.mkdir(parents=True)
+        self.state.rmdir()
+        self.write("Knowledge/Preferences/a.md", page(body=one, valid_from="2027-01-01"))
+        self.write("Knowledge/Preferences/b.md", page(body=two, **{"valid_from": "2027-01-01", **second}))
+        self.run_("migrate")
+        self.run_("dedup")
+        live, = self.sql("SELECT count(*) FROM memories WHERE status = 'live'")[0]
+        queued, = self.sql("SELECT count(*) FROM queue WHERE kind = 'conflict'")[0]
+        return live, queued
+
+    def test_formatting_only_differences_merge(self):
+        for one, two in (
+                ("Drink tea in the morning.", "Drink tea in the morning."),
+                ("Drink  tea in the morning. ", "Drink tea in the morning.\n"),
+                ("* Drink tea\n* Eat rice", "- Drink tea\n\n- Eat rice"),
+                ("Drink **tea** now, **朝**に", "Drink tea now, 朝に"),
+                ("\u304c\u3059", "\u304b\u3099\u3059")):
+            with self.subTest(one=one):
+                self.assertEqual(self.pair(one, two), (1, 0))
+                self.assertEqual(self.sql("SELECT status, superseded_by FROM memories WHERE id = 2"), [("superseded", 1)])
+                self.assertIn("[[Knowledge/Preferences/a]]", (self.paios / "Knowledge/Preferences/b.md").read_text())
+
+    def test_meaning_differences_do_not_merge(self):
+        for one, two in (
+                ("Do drink tea in the morning.", "Do not drink tea in the morning."),
+                ("毎朝かならず緑茶を飲む。", "毎朝かならず緑茶を飲まない。"),
+                ("Limit is 100 dollars a day.", "Limit is 1000 dollars a day."),
+                ("Keep the room at 5 C all day.", "Keep the room at -5 C all day."),
+                ("Keep the area at 10 m2 total.", "Keep the area at 10 m\u00b2 total."),
+                ("Weight limit is 20 kg here.", "Weight limit is 20 lb here."),
+                ("The visit is on 2027-01-02.", "The visit is on 2027-01-03."),
+                ("- 5 degrees at the window side", "+ 5 degrees at the window side"),
+                ("Result is 2**3**4 for the test", "Result is 234 for the test"),
+                ("The name is __init__ in the file", "The name is init in the file"),
+                ("Change notable things quickly", "Change no table things quickly"),
+                ("Say Yes to the offer at once", "Say yes to the offer at once"),
+                ("Run this\n```\na  b\n```\nand go", "Run this\n```\na b\n```\nand go")):
+            with self.subTest(one=one):
+                self.assertEqual(self.pair(one, two), (2, 1))
+
+    def test_unrelated_text_is_not_queued(self):
+        self.assertEqual(self.pair("Drinks green tea in the morning.", "Bicycle needs a new front tyre."), (2, 0))
+
+    def test_different_scope_subject_or_period_does_not_merge(self):
+        text = "Always confirm before sending."
+        for change in ({"scope": "other"}, {"subject_id": "someone"}, {"valid_from": "2027-02-01"},
+                       {"valid_to": "2027-02-01"}):
+            with self.subTest(change=change):
+                self.assertEqual(self.pair(text, text, **change)[0], 2)
+        self.assertEqual(self.pair(text, text, type="decision"), (2, 0))
+
+    def test_winner_order(self):
+        text = "Always confirm before sending."
+        self.write("Knowledge/Preferences/a.md", page("disputed", text, confidence=1.0))
+        self.write("Knowledge/Preferences/b.md", page(body=text, confidence=0.5))
+        self.write("Knowledge/Preferences/c.md", page(body=text, confidence=0.8))
+        self.write("Knowledge/Preferences/d.md", page(body=text, confidence=0.8))
+        self.run_("migrate")
+        self.run_("dedup")
+        self.assertIn("scanned=4 merged=1 superseded=3 queued=0 errors=0", self.out)
+        self.assertEqual(self.sql("SELECT id, status, superseded_by FROM memories"),
+                         [(1, "superseded", 3), (2, "superseded", 3), (3, "live", None), (4, "superseded", 3)])
+        # The merged-away held record no longer waits for a decision.
+        self.assertEqual(self.sql("SELECT state FROM queue"), [("settled",)])
+
+    def test_second_run_changes_nothing(self):
+        self.standard()
+        self.write("Knowledge/Preferences/tea 2.md", PAGE.replace("No sugar", "Some sugar"))
+        self.run_("migrate")
+        self.run_("dedup")
+        self.assertRegex(self.out, r"^2027-03-10 scanned=10 merged=1 superseded=1 queued=1 errors=0\n$")
+        dump, tree = self.dump(), self.tree()
+        self.run_("dedup", now="2027-03-11T12:00:00+09:00")
+        self.assertIn("merged=0 superseded=0 queued=0 errors=0", self.out)
+        self.assertEqual(self.dump(), dump)
+        self.assertEqual(self.tree(), tree)
+        self.run_("verify")
+
+
+class Queue(Case):
+    def conflicts(self, count):
+        """`count` independent similar pairs: records (1, 2), (3, 4), ..."""
+        for n in range(count):
+            for value in ("up", "down"):
+                self.add("Item %s stays %s." % (chr(65 + n) * 12, value), "%s%d" % (value, n), "kind-%c" % (97 + n))
+        self.run_("dedup")
+
+    def item(self, number=1):
+        return self.sql("SELECT state, decision, actor FROM queue WHERE id = ?", number)[0]
+
+    def test_list(self):
+        self.conflicts(7)
+        out = self.run_("queue", "list").splitlines()
+        self.assertEqual(len(out), 5)
+        self.assertIn("up0", out[0])
+        self.assertIn("down0", out[0])
+        self.assertNotIn("stays", self.out)
+        self.assertIn("5 of 7", self.err)
+        self.assertEqual(len(self.run_("queue", "list", "--limit", 2).splitlines()), 2)
+
+    def test_keep_both_is_final(self):
+        self.conflicts(1)
+        self.run_("queue", "settle", 1, "--keep-both", "--reason", "different days")
+        self.assertEqual(self.item(), ("settled", "keep-both", "owner"))
+        self.assertEqual(self.sql("SELECT status FROM memories"), [("live",), ("live",)])
+        self.run_("dedup")
+        self.assertIn("queued=0", self.out)
+        self.run_("queue", "settle", 1, "--keep-both", "--reason", "again", code=1)
+
+    def test_supersede(self):
+        self.conflicts(1)
+        self.run_("queue", "settle", 1, "--supersede", 1, "--by", 2, "--reason", "newer", "--actor", "nightly")
+        self.assertEqual(self.sql("SELECT status, superseded_by, reason FROM memories WHERE id = 1"),
+                         [("superseded", 2, "newer")])
+        self.assertFalse((self.state / "current/1.md").exists())
+
+    def test_wrong_decisions(self):
+        self.conflicts(1)
+        self.add("else", "Else", "other")
+        for decision in (["--supersede", 1, "--by", 3], ["--supersede", 1, "--by", 1], ["--confirm"], ["--retire"]):
+            self.run_("queue", "settle", 1, *decision, "--reason", "r", code=1)
+        for arguments in (["--keep-both"], ["--reason", "r"], ["--supersede", 1, "--reason", "r"],
+                          ["--keep-both", "--owner", "--reason", "r"], ["--keep-both", "--by", 2, "--reason", "r"]):
+            self.run_("queue", "settle", 1, *arguments, code=2)
+        self.run_("queue", "settle", 1, "--keep-both", "--reason", " ", code=1)
+        self.run_("queue", "settle", 9, "--keep-both", "--reason", "r", code=1)
+        self.assertEqual(self.item()[0], "open")
+
+    def test_held_records(self):
+        for name in "ab":
+            self.write("Knowledge/Entities/%s.md" % name, page("disputed", "body " + name, id="entity-" + name, title=name))
+        self.run_("migrate")
+        self.run_("queue", "settle", 1, "--keep-both", "--reason", "r", code=1)
+        self.run_("queue", "settle", 1, "--confirm", "--reason", "checked")
+        self.run_("queue", "settle", 2, "--retire", "--reason", "wrong")
+        self.assertEqual(self.sql("SELECT status, superseded_by FROM memories"), [("live", None), ("superseded", None)])
+        self.assertTrue((self.state / "current/1.md").exists())
+        retired = (self.paios / "Knowledge/Entities/b.md").read_text()
+        self.assertIn("id: entity-b", retired)
+        self.assertIn("status: superseded", retired)
+        self.assertNotIn("body b", retired)
+        self.run_("verify")
+
+    def test_owner_items_reach_the_review_page(self):
+        self.conflicts(2)
+        self.run_("queue", "settle", 1, "--owner", "--reason", "cannot tell", "--actor", "nightly")
+        self.assertEqual(self.item(), ("owner", "owner", "nightly"))
+        review = (self.paios / "Runtime/Memory Review.md").read_text()
+        self.assertIn("up0", review)
+        self.assertNotIn("up1", review)
+        self.assertNotIn("stays", review)
+        self.assertIn("Waiting for the nightly review: 1", review)
+        self.assertEqual(len(self.run_("queue", "list").splitlines()), 1)
+        self.run_("queue", "settle", 1, "--keep-both", "--reason", "r", "--actor", "nightly", code=1)
+        self.run_("queue", "settle", 1, "--keep-both", "--reason", "r")
+        self.assertNotIn("up0", (self.paios / "Runtime/Memory Review.md").read_text())
+
+    def test_nightly_cap_across_the_jst_day_boundary(self):
+        self.conflicts(12)
+        late = "2027-03-10T23:59:59+09:00"
+        # The same instant written in UTC: the limit follows the JST day.
+        early_utc = "2027-03-09T15:00:00+00:00"
+        settle = lambda n, now, code=0, how="--keep-both", actor="nightly": self.run_(
+            "queue", "settle", n, how, "--reason", "r", "--actor", actor, now=now, code=code)
+        settle(1, early_utc)
+        settle(2, late, how="--owner")
+        for n in (3, 4, 5):
+            settle(n, late)
+        settle(6, late, code=1)
+        self.assertEqual(self.item(6)[0], "open")
+        # The owner is not limited, and finishing a handed-over item gives nothing back.
+        settle(2, late, actor="owner")
+        settle(6, late, code=1)
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.db().execute("UPDATE queue SET state = 'settled', actor = 'nightly', decision = 'keep-both',"
+                              " decided = ? WHERE id = 6", (late,))
+        for n in range(6, 11):
+            settle(n, "2027-03-11T00:00:00+09:00")
+        settle(11, "2027-03-10T15:30:00+00:00", code=1)
+
+
+class Schedule(Case):
+    def setUp(self):
+        super().setUp()
+        self.jobs.parent.mkdir(parents=True)
+        self.set_jobs([("PAIOS Daily Maintenance", {})])
+        self.add("x")
+
+    def set_jobs(self, jobs):
+        self.jobs.unlink() if self.jobs.exists() else None
+        db = sqlite3.connect(str(self.jobs))
+        db.execute("CREATE TABLE cron_jobs (name TEXT, job_json TEXT, state_json TEXT)")
+        db.executemany("INSERT INTO cron_jobs VALUES (?, '{}', ?)",
+                       [(name, state if isinstance(state, str) else json.dumps(state)) for name, state in jobs])
+        db.commit()
+        db.close()
+
+    def outcome(self, now):
+        (self.state / "last-dedup").unlink() if (self.state / "last-dedup").exists() else None
+        self.run_("dedup", "--scheduled", now=now)
+        self.assertEqual(self.out.count("\n"), 1)
+        return "ran" if "scanned=" in self.out else re.search(r"skipped|deferred", self.out).group()
+
+    def test_brief_window(self):
+        for clock, expected in (("05:54:59", "ran"), ("05:55:00", "skipped"), ("06:00:00", "skipped"),
+                                ("06:45:00", "skipped"), ("06:45:59", "skipped"), ("06:46:00", "ran")):
+            with self.subTest(clock=clock):
+                self.assertEqual(self.outcome("2027-03-10T%s+09:00" % clock), expected)
+        self.assertEqual(self.outcome("2027-03-09T21:10:00+00:00"), "skipped")
+
+    def test_first_of_the_month(self):
+        for now, expected in (("2027-04-01T00:00:00+09:00", "deferred"), ("2027-04-01T04:59:59+09:00", "deferred"),
+                              ("2027-04-01T05:00:00+09:00", "ran"), ("2027-04-02T04:30:00+09:00", "ran"),
+                              ("2027-03-31T19:30:00+00:00", "deferred"), ("2027-03-31T23:59:59+09:00", "ran")):
+            with self.subTest(now=now):
+                self.assertEqual(self.outcome(now), expected)
+
+    def test_once_a_day(self):
+        self.run_("dedup", "--scheduled", now="2027-03-10T04:30:00+09:00")
+        tree = self.tree()
+        self.run_("dedup", "--scheduled", now="2027-03-10T05:10:00+09:00")
+        self.assertIn("skipped", self.out)
+        self.assertEqual(self.tree(), tree)
+        self.run_("dedup", "--scheduled", now="2027-03-11T04:30:00+09:00")
+        self.assertIn("scanned=", self.out)
+
+    def test_failed_run_is_retried(self):
+        index = self.workspace / "MEMORY.md"
+        index.unlink()
+        index.write_text("my edit")
+        self.run_("dedup", "--scheduled", now="2027-03-10T04:30:00+09:00", code=1)
+        index.unlink()
+        self.run_("dedup", "--scheduled", now="2027-03-10T05:10:00+09:00")
+        self.assertIn("scanned=", self.out)
+
+    def test_already_done_but_stale_views_are_rendered(self):
+        self.run_("dedup", "--scheduled", now="2027-03-10T04:30:00+09:00")
+        (self.state / "generation").write_text("0")
+        (self.state / "current/1.md").unlink()
+        self.run_("dedup", "--scheduled", now="2027-03-10T05:10:00+09:00")
+        self.assertTrue((self.state / "current/1.md").exists())
+
+    def test_running_maintenance_defers(self):
+        now = 1804620600000  # 2027-03-10T04:30:00+09:00
+        for name, state, expected in (
+                ("PAIOS Weekly Maintenance", {"runningAtMs": now - 60000}, "deferred"),
+                ("PAIOS Weekly Maintenance", {"queuedAtMs": now - 60000}, "deferred"),
+                ("PAIOS Weekly Maintenance", {"runningAtMs": now - 7200000}, "deferred"),
+                ("PAIOS Weekly Maintenance", {"runningAtMs": now - 7200001}, "ran"),
+                ("PAIOS Weekly Maintenance", {"lastRunAtMs": now - 60000}, "ran"),
+                ("Some other job", {"runningAtMs": now - 60000}, "ran")):
+            with self.subTest(name=name, state=state):
+                self.set_jobs([("PAIOS Daily Maintenance", {}), (name, state)])
+                self.assertEqual(self.outcome("2027-03-10T04:30:00+09:00"), expected)
+
+    def test_unreadable_job_state_defers(self):
+        early = "2027-03-10T04:30:00+09:00"
+        for jobs in ([("PAIOS Daily Maintenance", "not json")], [("PAIOS Daily Maintenance", "[]")],
+                     [("PAIOS Daily Maintenance", {"runningAtMs": "soon"})], [("Renamed", {})], []):
+            with self.subTest(jobs=jobs):
+                self.set_jobs(jobs)
+                self.assertEqual(self.outcome(early), "deferred")
+        self.jobs.write_bytes(b"not a database at all" * 100)
+        self.assertEqual(self.outcome(early), "deferred")
+        self.jobs.unlink()
+        self.assertEqual(self.outcome(early), "deferred")
+        self.assertFalse(self.jobs.exists())
+
+    def test_job_state_is_not_modified(self):
+        before = self.jobs.read_bytes(), sorted(self.jobs.parent.iterdir())
+        self.assertEqual(self.outcome("2027-03-10T04:30:00+09:00"), "ran")
+        self.assertEqual((self.jobs.read_bytes(), sorted(self.jobs.parent.iterdir())), before)
+
+
+class Install(Case):
+    def install(self, *args, code=0, **env):
+        # A stand-in launchctl that records its arguments, so no real agent is touched.
+        tools = self.home / "tools"
+        tools.mkdir(exist_ok=True)
+        fake = tools / "launchctl"
+        fake.write_text('#!/bin/bash\necho "$@" >>"$HOME/launchctl.log"\n')
+        fake.chmod(0o755)
+        done = subprocess.run([str(BIN / "memdb-install"), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env={"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % tools,
+                                   "DOTFILES_DIR": str(BIN.parent), **env})
+        self.assertEqual(done.returncode, code, done.stderr.decode())
+        return done.stdout
+
+    def test_print(self):
+        import plistlib
+        out = self.install("--print", DOTFILES_DIR="/x/a & b")
+        self.assertEqual({p.name for p in self.home.iterdir()}, {"My vault", ".openclaw", "tools"})
+        subprocess.run(["/usr/bin/plutil", "-lint", "-"], input=out, check=True, stdout=subprocess.DEVNULL)
+        plist = plistlib.loads(out)
+        self.assertEqual(plist["Label"], "com.izyuumi.memdb-dedup")
+        self.assertEqual(plist["ProgramArguments"],
+                         ["/usr/bin/python3", "-I", "-B", "/x/a & b/bin/memdb", "dedup", "--scheduled"])
+        self.assertEqual(plist["StartCalendarInterval"], [{"Hour": 4, "Minute": 30}, {"Hour": 5, "Minute": 10}])
+        self.assertNotIn("RunAtLoad", plist)
+        for key in ("StandardOutPath", "StandardErrorPath"):
+            self.assertEqual(plist[key], str(self.state / "dedup.log"))
+
+    def test_install_and_uninstall(self):
+        plist = self.home / "Library/LaunchAgents/com.izyuumi.memdb-dedup.plist"
+        self.install(code=1)
+        self.assertFalse(plist.exists())
+        self.write("openclaw.sqlite", "", self.jobs.parent)
+        self.install()
+        self.assertTrue(plist.exists())
+        self.assertEqual(mode(self.state), 0o700)
+        self.assertIn("bootstrap gui/", (self.home / "launchctl.log").read_text())
+        self.install()
+        self.install("--uninstall")
+        self.assertFalse(plist.exists())
+        self.install("--uninstall")
+        self.install("--bogus", code=2)
+
+
+if __name__ == "__main__":
+    unittest.main()
