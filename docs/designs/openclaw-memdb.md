@@ -196,8 +196,8 @@ Rules only, no model.
 ## Review queue
 
 `queue list` gives the oldest open items, five at most for the nightly job, as
-`item 1 (held): memory 86 — label`. `queue settle` takes the item number; given a memory
-ID that is not an open item, it settles nothing and names the right item.
+`item 1 (held): memory 86 — label`. `queue settle` takes the item number; given the
+ID of a memory that an open item holds, it settles nothing and names that item.
 `queue settle` needs a reason and one decision: `--keep-both`,
 `--supersede LOSER --by WINNER` (for a held item, any live record of the same kind),
 `--confirm` (held becomes live), `--retire` (held becomes superseded with no successor)

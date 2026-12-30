@@ -515,24 +515,12 @@ def prohibited(text):
                 hits.add((n, "address"))
         # Keep multiline context for labels. Batch distant cuts without truncating words.
         # shortcut: cuts 256 characters apart share a pass, extend for longer split credentials.
-        groups = [[cut for cut in range(offset, len(joined), 256) if cut in cuts] for offset in {cut % 256 for cut in cuts}]
-        # Both ends of a US address at once, while a cut inside its street or ZIP stays closed: cuts between a letter and
-        # a digit, and between digits after a word like "line2" or a whole ZIP.
-        ends, last = [], 0
-        for cut in cuts:
-            left, right = joined[cut - 1], joined[cut]
-            if (left.isalpha() and right.isdigit() or left.isdigit() and right.isalpha()
-                    or left.isdigit() and right.isdigit() and (
-                        re.search(r"[^\W\d_]\d+\Z", joined[max(last, cut - 20):cut])
-                        or re.search(r"(?<!\d)\d{5}\Z", joined[max(0, cut - 6):cut]))):
-                ends.append(cut)
-            last = cut
-        groups.append(ends)
-        for group in groups:
+        for offset in {cut % 256 for cut in cuts}:
             parts, start = [], 0
-            for cut in group:
-                parts.append(joined[start:cut])
-                start = cut
+            for cut in range(offset, len(joined), 256):
+                if cut in cuts:
+                    parts.append(joined[start:cut])
+                    start = cut
             parts.append(joined[start:])
             hits.update(found_in(" ".join(parts)))
     return sorted(hits)

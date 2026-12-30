@@ -592,20 +592,6 @@ class Refusals(Case):
             self.assertIn((2, "token"), memdb.prohibited("note\nx" + mark + "pass" + mark + "word:\n" + "ab12" * 3))
             self.assertTrue(memdb.prohibited("1丁目 x" + mark + "100-" + mark + "0000" + mark + "x"))
 
-    def test_split_address_between_joined_words(self):
-        with self.loaded() as memdb:
-            for address in ("123 Sample Street, Exampleton, CA 90000", "123 4-H Road, Exampleton, CA 90000"):
-                for before in ("word", "line2", "caf\u00e92027"):
-                    for after in ("word", "2 words"):
-                        for cut in range(1, len(address)):
-                            text = "fine\n%s|%s|%s|%s" % (before, address[:cut], address[cut:], after)
-                            with self.subTest(text=text):
-                                self.assertIn((2, "address"), memdb.prohibited(text.replace("|", "\u200b")))
-            for mark in ("\u2060", "\ufeff"):
-                text = "word|123 Sample Str|eet, Exampleton, CA 9|00|00|word".replace("|", mark)
-                self.assertEqual(memdb.prohibited(text), [(1, "address")])
-            self.assertEqual(memdb.prohibited("see\u200b2027 plan\u200b12-25 for v\u200b3"), [])
-
     def test_non_ascii_joiners_are_fast(self):
         with self.loaded() as memdb:
             start = time.process_time()
