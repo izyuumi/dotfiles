@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Install + load the memdb dedup launchd agent. Only for the Mac that runs OpenClaw.
+# Idempotent: safe to re-run.
+#   memdb-install              write the plist and load it
+#   memdb-install --print      print the plist, touch nothing
+#   memdb-install --uninstall  unload and remove it; the store stays
+
+set -euo pipefail
+
+LABEL="com.izyuumi.memdb-dedup"
+MEMDB="${DOTFILES_DIR:-$HOME/dotfiles}/bin/memdb"
+STATE_DIR="$HOME/.openclaw/memdb"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+UID_NUM="$(id -u)"
+
+xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+print_plist() {
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$LABEL</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>-I</string>
+        <string>-B</string>
+        <string>$(xml "$MEMDB")</string>
+        <string>dedup</string>
+        <string>--scheduled</string>
+    </array>
+
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict>
+            <key>Hour</key>
+            <integer>4</integer>
+            <key>Minute</key>
+            <integer>30</integer>
+        </dict>
+        <dict>
+            <key>Hour</key>
+            <integer>5</integer>
+            <key>Minute</key>
+            <integer>10</integer>
+        </dict>
+    </array>
+
+    <key>StandardOutPath</key>
+    <string>$(xml "$STATE_DIR/dedup.log")</string>
+
+    <key>StandardErrorPath</key>
+    <string>$(xml "$STATE_DIR/dedup.log")</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>
+PLIST
+}
+
+# "Not there" has its own message and exit code. Any other failure of launchctl proves nothing.
+absent() {
+  local out code=0
+  out="$(launchctl print "gui/$UID_NUM/$LABEL" 2>&1)" || code=$?
+  [ "$code" -eq 113 ] || { [ "$code" -ne 0 ] && [[ "$out" == *"Could not find"* ]]; }
+}
+
+unload() {
+  if absent; then return; fi
+  launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+  # bootout returns before a running job has ended.
+  for _ in {1..20}; do
+    if absent; then
+      echo "agent unloaded"
+      return
+    fi
+    sleep 0.5
+  done
+  echo "error: $LABEL is still loaded, or launchctl cannot tell; the plist is kept: $PLIST" >&2
+  exit 1
+}
+
+case "${1:-}" in
+  --print)
+    print_plist
+    exit 0
+    ;;
+  --uninstall)
+    unload
+    rm -f "$PLIST"
+    echo "plist removed: $PLIST"
+    exit 0
+    ;;
+  "") ;;
+  *)
+    echo "usage: memdb-install [--print | --uninstall]" >&2
+    exit 2
+    ;;
+esac
+
+if [ ! -x "$MEMDB" ]; then
+  echo "error: $MEMDB missing or not executable" >&2
+  exit 1
+fi
+if [ ! -f "$HOME/.openclaw/state/openclaw.sqlite" ]; then
+  echo "error: OpenClaw does not run on this Mac" >&2
+  exit 1
+fi
+if [ "$(date +%z)" != "+0900" ]; then
+  echo "warning: launchd uses local time, which is not JST here" >&2
+fi
+
+mkdir -p "$(dirname "$PLIST")" "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+unload
+print_plist >"$PLIST"
+chmod 644 "$PLIST"
+launchctl bootstrap "gui/$UID_NUM" "$PLIST"
+
+echo "loaded agent: $LABEL"
+echo "verify:   launchctl print gui/$UID_NUM/$LABEL | head"
+echo "logs:     tail -f $STATE_DIR/dedup.log"
+echo "disable:  $0 --uninstall"
