@@ -583,6 +583,62 @@ class Refusals(Case):
             with self.subTest(value=value):
                 self.add(value)
 
+    def test_hidden_boundaries_keep_context(self):
+        mark = "\u200b"
+        with self.loaded() as memdb:
+            for size in (8, 9, 10):
+                token = "1" * size + ":" + "a" * 35
+                self.assertTrue(memdb.prohibited("x" + mark + token[:4] + mark + token[4:] + mark + "x"))
+            self.assertIn((2, "token"), memdb.prohibited("note\nx" + mark + "pass" + mark + "word:\n" + "ab12" * 3))
+            self.assertTrue(memdb.prohibited("1丁目 x" + mark + "100-" + mark + "0000" + mark + "x"))
+
+    def test_non_ascii_joiners_are_fast(self):
+        with self.loaded() as memdb:
+            start = time.process_time()
+            self.assertFalse(memdb.prohibited("می\u200cروم " * 4000))
+            self.assertLess(time.process_time() - start, 0.5)
+
+    def test_format_boundaries_are_local(self):
+        with self.loaded() as memdb:
+            for mark in ("\ufeff", "👩\u200d👧"):
+                self.assertFalse(memdb.prohibited(mark + " see task-2027-01-02-weekly-plan-review"))
+            for value in ("password=" + "ab12" * 3, "4111" + "1111" * 3, "ak" + "ia" + "abcd" * 4):
+                with self.subTest(length=len(value)):
+                    self.assertTrue(memdb.prohibited("word\u200b" + value[:4] + "\u2060" + value[4:] + "\u200bword"))
+            for mark in "İı":
+                self.assertTrue(memdb.prohibited(mark + "123 Sample Street, Exampleton, CA 90000" + mark))
+
+    def test_repeated_labels_and_jwt(self):
+        with self.loaded() as memdb:
+            self.assertTrue(memdb.prohibited("token:abc-token: " + "a1" * 5))
+            for prefix in ("eyJ-", "token:"):
+                with self.subTest(prefix=prefix):
+                    start = time.process_time()
+                    self.assertFalse(memdb.prohibited(prefix * 9000))
+                    self.assertLess(time.process_time() - start, 0.5)
+
+    def test_followup_boundaries(self):
+        token = SECRETS["token"][0]
+        with self.loaded() as memdb:
+            for mark in "İı":
+                with self.subTest(mark=mark):
+                    self.assertTrue(memdb.prohibited(mark + token))
+            for mark in "+-.":
+                with self.subTest(mark=mark):
+                    self.assertTrue(memdb.prohibited("demo" + mark + "://" + "user:pass" + "@example.test"))
+            with self.subTest(case="format"):
+                self.assertTrue(memdb.prohibited("word\u200b" + token[:3] + "\u2060" + token[3:]))
+            with self.subTest(case="letters"):
+                self.assertTrue(memdb.prohibited("ak" + "ia" + "abcd" * 4))
+
+    def test_followup_repeated_prefix(self):
+        with self.loaded() as memdb:
+            line = "sk-" * 12000
+            start = time.process_time()
+            self.assertFalse(memdb.prohibited(line))
+            self.assertLess(time.process_time() - start, 0.5)
+            self.assertTrue(memdb.prohibited(line + "1"))
+
     def test_no_character_around_a_secret_hides_it(self):
         letters, mixed = "abcdEFGH" * 4, "a1B2" * 9
         values = {"token: %s" % letters: "token", "API_KEY=%s" % letters: "token", "Password: hunter2%s" % letters: "token",
@@ -1519,6 +1575,38 @@ class Dedup(Case):
         self.assertIn(" merged=1 superseded=1 ", self.out)  # only the pair whose subject really is the same
         self.run_("dedup")
         self.assertIn(" merged=0 superseded=0 queued=0 ", self.out)
+        self.run_("verify")
+
+    def test_subject_comments_distinguish_pages(self):
+        for name in ("Smith", "Jones"):
+            self.write("World/%s.md" % name, '---\nsubject_id: bob # %s\ntitle: T\nvalid_from: 2027-01-01\n---\nSame\n' % name)
+        self.run_("migrate")
+        self.run_("dedup")
+        self.assertIn("merged=0 superseded=0 queued=1", self.out)
+
+    def test_quoted_marker_ids_merge(self):
+        for n, name in enumerate(("!bob", " !bob ")):
+            self.write("World/%d.md" % n, '---\nid: "%s"\ntitle: T\nvalid_from: 2027-01-01\n---\nSame\n' % name)
+        self.run_("migrate")
+        self.run_("dedup")
+        self.assertIn("merged=1 superseded=1", self.out)
+
+    def test_followup_subject_form(self):
+        for n, subject in enumerate((" user-A ", "user-A", wide("user-A"))):
+            self.write("World/%d.md" % n, '---\nsubject_id: "%s"\ntitle: T\nvalid_from: 2027-01-01\n---\nSame\n' % subject)
+        self.run_("migrate")
+        self.run_("dedup")
+        self.assertIn("merged=1 superseded=2", self.out)
+
+    def test_followup_quoted_marker_and_tab(self):
+        ids = ("!bob", "a\tb")
+        for n, ident in enumerate(ids):
+            self.write("World/%d.md" % n, '---\nid: "%s"\n---\nSame\n' % ident)
+        self.run_("migrate")
+        for n, ident in enumerate(ids):
+            with self.subTest(n=n):
+                self.add("Newer", "T", "entity", "--supersedes", n + 1)
+                self.assertIn('id: "%s"' % ident, (self.paios / ("World/%d.md" % n)).read_text())
         self.run_("verify")
 
     def test_quoted_ids_keep_their_bytes_and_compare_normalised(self):

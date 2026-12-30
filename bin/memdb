@@ -341,9 +341,14 @@ def identity(value):
 
 def named(text, name):
     """A subject or ID from the front matter exactly as written, or "" if it is no identity or no plain value."""
-    value = front_matter(text).get(name)
-    clear = identity(value) and not spread(text, name) and not re.match(r"[>|\[{&*!]", value)
-    return value if clear else ""
+    for key, raw in reversed(read_front(text)[0]):
+        if key == name:
+            field = raw.split(":", 1)[1].strip()
+            if spread(text, name) or re.match(r"[>|\[{&*!]", field):
+                return ""
+            value = scalar(field)
+            return value if identity(value) else ""
+    return ""
 
 
 def stated(text):
@@ -391,7 +396,7 @@ def trigrams(text):
 
 # What must not be stored. All rules read the copies that prohibited() makes and ignore case. A token, card number or
 # postcode ends at any character that is not an ASCII letter or digit.
-LABEL = (r"(?:(?<![a-z0-9])(?:password|passwd|passphrase|(?:api|access|secret)[_ -]?key|secret"
+LABEL = (r"(?:(?a:(?<![a-z0-9]))(?:password|passwd|passphrase|(?:api|access|secret)[_ -]?key|secret"
          r"|token)|パスワード)[\"']?\s*[:=]\s*[\"'`]?(?!https?:|1password|[$<{\[])")
 # A US state and the gap before its ZIP. Codes that are also words count in lower case only after a comma or with a ZIP
 # that the state has, and ID, which is also "ID 12345", only with such a ZIP.
@@ -406,25 +411,27 @@ US_STATE = (r"(?:(?:AK|AZ|AR|CA|CT|DC|FL|GA|IL|IA|KS|KY|MD|MI|MN|MS|MO|MT|NE|NV|
             r"|(?:North|South) (?:Carolina|Dakota)|Ohio|Oklahoma|Oregon|Pennsylvania|Puerto Rico|Rhode Island|Tennessee"
             r"|Texas|Utah|Vermont|(?:West )?Virginia|Washington|Wisconsin|Wyoming),? +)")
 JA = "\u3005\u3006\u3040-\u30ff\u4e00-\u9fff"
+TOKEN = (r"(?:"
+         r"[srp]k_live_[a-z0-9]{16,}|gh[pousr]_[a-z0-9]{36,}"
+         r"|github_pat_[a-z0-9_]{30,}|glpat-[a-z0-9_-]{20,}|npm_[a-z0-9]{36}|hf_[a-z0-9]{30,}"
+         r"|xox[abeprs]-[a-z0-9-]{10,}|(?-i:A[KS]IA[0-9A-Z]{16})|A[KS]IA[a-z0-9]{16}(?![a-z0-9])"
+         r"|AIza[a-z0-9_-]{35}|ya29\.[a-z0-9_-]{20,}"
+         r"|tskey-[a-z0-9_-]{16,}|whsec_[a-z0-9+/]{20,}|\d{8,10}:[a-z0-9_-]{35}(?![a-z0-9])"
+         r"|bearer\s+[a-z0-9._~+/-]{20,})")
+JWT_HEAD = re.compile(r"(?<![a-z0-9])eyJ[a-z0-9_-]{5,}", re.I | re.ASCII)
+JWT_TAIL = re.compile(r"\.eyJ[a-z0-9_-]{5,}\.[a-z0-9_-]{5,}", re.I | re.ASCII)
+MIXED = re.compile(LABEL + r"(?=[^\s\"'`,;|)]{8})", re.I)
+SK = r"sk-[a-z0-9_-]{20,}"
+BOUNDARY = r"(?<![a-z0-9])"
 RULES = [
     ("private-key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY|AGE-SECRET-KEY-1"),
-    ("token", r"(?<![a-z0-9])(?:"
-              r"sk-(?=[a-z0-9_-]*\d)[a-z0-9_-]{20,}|[srp]k_live_[a-z0-9]{16,}|gh[pousr]_[a-z0-9]{36,}"
-              r"|github_pat_[a-z0-9_]{30,}|glpat-[a-z0-9_-]{20,}|npm_[a-z0-9]{36}|hf_[a-z0-9]{30,}"
-              # In lower case, "asia" and "akia" start ordinary words, so those need a digit and an end.
-              r"|xox[abeprs]-[a-z0-9-]{10,}|(?-i:A[KS]IA[0-9A-Z]{16})|A[KS]IA(?=[a-z]*\d)[a-z0-9]{16}(?![a-z0-9])"
-              r"|AIza[a-z0-9_-]{35}|ya29\.[a-z0-9_-]{20,}"
-              r"|tskey-[a-z0-9_-]{16,}|whsec_[a-z0-9+/]{20,}|\d{8,10}:[a-z0-9_-]{35}(?![a-z0-9])"
-              r"|eyJ[a-z0-9_-]{5,}\.eyJ[a-z0-9_-]{5,}\.[a-z0-9_-]{5,}"
-              r"|bearer\s+[a-z0-9._~+/-]{20,})"),
-    ("token", r"(?<=[a-z0-9])://[^\s/:@]+:[^\s/@]+@"),
-    ("token", LABEL + r"(?=\S*\d)(?=\S*[a-z])[^\s\"'`,;|)]{8,}"),
+    ("token", r"(?<=[a-z0-9+.-])://[^\s/:@]+:[^\s/@]+@"),
     # Letters only is a key too if it is longer than words are.
     ("token", LABEL + r"[a-z+/=]{24,}(?![a-z0-9])"),
     # A full US address: number, street, then state and ZIP close by.
-    ("address", r"(?<![a-z0-9])\d{1,6}[a-z]?(?: +[nsew]\.?)?(?: +\w[\w.'-]*){1,5} +"
+    ("address", r"(?a:(?<![a-z0-9]))\d{1,6}[a-z]?(?: +[nsew]\.?)?(?: +\w[\w.'-]*){1,5} +"
                 r"(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|place|pl|way|terrace|ter"
-                r"|parkway|pkwy|highway|hwy|circle|cir|square|sq)(?![a-z0-9])[\s\S]{0,80}?(?<![a-z0-9])" + US_STATE + r"\d{5}(?![a-z0-9])"),
+                r"|parkway|pkwy|highway|hwy|circle|cir|square|sq)(?a:(?![a-z0-9]))[\s\S]{0,80}?(?a:(?<![a-z0-9]))" + US_STATE + r"\d{5}(?a:(?![a-z0-9]))"),
 ]
 RULES = [(name, re.compile(pattern, re.I)) for name, pattern in RULES]
 # Only the groupings and prefixes that issuers use, so timestamps, IDs and floats are not candidates.
@@ -456,23 +463,83 @@ def luhn(digits):
     return sum(d // 10 + d % 10 for d in doubled) % 10 == 0
 
 
+def token_hits(text):
+    # A failed suffix lacks a digit or letter through the next whitespace.
+    checked = 0
+    for match in MIXED.finditer(text):
+        if match.end() < checked:
+            continue
+        run = re.compile(r"\S+").match(text, match.end())
+        checked = run.end()
+        if re.search(r"\d", run.group()) and re.search("[a-z]", run.group(), re.I):
+            yield match.start(), "token"
+    for match in JWT_HEAD.finditer(text):
+        if JWT_TAIL.match(text, match.end()):
+            yield match.start(), "token"
+    # Consume the entire run once. A later sk- in a digit-free run cannot match either.
+    for match in re.finditer(BOUNDARY + SK, text, re.I | re.ASCII):
+        if re.search("[0-9]", match.group()):
+            yield match.start(), "token"
+    for match in re.finditer(BOUNDARY + TOKEN, text, re.I | re.ASCII):
+        yield match.start(), "token"
+
+
 def prohibited(text):
     """(line, rule) of everything that must not be stored. Never the value itself."""
     text = unicodedata.normalize("NFKC", text)
     text = re.sub(r"(?<=\d)[\u2010-\u2015\u2212\u30fc](?=\d)", "-", text)
     # An invisible character can split a value or end it, so both readings are checked.
-    copies = {"\n".join(line.translate(table).translate(SPACED) for line in text.split("\n")) for table in (FORMAT, {})}
-    return sorted({hit for copy in copies for hit in found_in(copy)})
+    spaced = "\n".join(line.translate(SPACED) for line in text.split("\n"))
+    hits = found_in(spaced)
+    stripped = text.translate(FORMAT)
+    if stripped != text:
+        joined = "\n".join(line.translate(SPACED) for line in stripped.split("\n"))
+        hits.update(found_in(joined))
+        # Only restore boundaries touching ASCII. Joiners inside ordinary non-ASCII words
+        # already have non-ASCII neighbours in the joined copy.
+        cuts, pos = {}, 0
+        for n, line in enumerate(text.split("\n"), 1):
+            for char in line:
+                if ord(char) not in FORMAT:
+                    pos += 1
+                elif 0 < pos < len(joined) and (joined[pos - 1].isascii() or joined[pos].isascii()):
+                    cuts[pos] = n
+            pos += 1
+        for cut, n in cuts.items():
+            # Restore both ends of a fixed-length value surrounded by words.
+            for size in (14, 15, 16, 17, 19, 20, 44, 45, 46):
+                if cuts.get(cut + size) == n:
+                    for _, rule in found_in(joined[cut:cut + size]):
+                        hits.add((n, rule))
+            if cut + 8 in cuts and POSTCODE.fullmatch(joined[cut:cut + 8]) and near_street(joined, cut, cut + 8):
+                hits.add((n, "address"))
+        # Keep multiline context for labels. Batch distant cuts without truncating words.
+        # shortcut: cuts 256 characters apart share a pass, extend for longer split credentials.
+        for offset in {cut % 256 for cut in cuts}:
+            parts, start = [], 0
+            for cut in range(offset, len(joined), 256):
+                if cut in cuts:
+                    parts.append(joined[start:cut])
+                    start = cut
+            parts.append(joined[start:])
+            hits.update(found_in(" ".join(parts)))
+    return sorted(hits)
+
+
+def near_street(text, start, end):
+    return STREET.search(text[max(0, start - 100):start]) or STREET.search(text[end:end + 100])
 
 
 def found_in(text):
-    hits = [(match.start(), name) for name, rule in RULES for match in rule.finditer(text)]
+    hits = list(token_hits(text))
+    hits += [(match.start(), name) for name, rule in RULES for match in rule.finditer(text)]
     hits += [(m.start(), "card") for m in CARD.finditer(text) if luhn(re.sub(r"\D", "", m.group()))]
     hits += [(match.start(), "address") for match in ADDRESS.finditer(text)]
     for match in POSTCODE.finditer(text):
-        if STREET.search(text[max(0, match.start() - 100):match.start()]) \
-                or STREET.search(text[match.end():match.end() + 100]):
+        if near_street(text, match.start(), match.end()):
             hits.append((match.start(), "address"))
+    if "\n" not in text:
+        return {(1, name) for _, name in hits}
     return {(text.count("\n", 0, start) + 1, name) for start, name in hits}
 
 
@@ -858,7 +925,9 @@ SHOWN = {"live": "current", "held": "held", "superseded": "superseded"}
 
 
 def plain(value):
-    return value if re.fullmatch(r"[A-Za-z_][\w.-]*", value) else json.dumps(value, ensure_ascii=False)
+    if re.fullmatch(r"[A-Za-z_][\w.-]*", value):
+        return value
+    return '"' + "\t".join(json.dumps(part, ensure_ascii=False)[1:-1] for part in value.split("\t")) + '"'
 
 
 def page_id(owner):
@@ -1209,8 +1278,14 @@ def dedup(db):
         about = subject or identity(row["origin_id"]) or row["id"]
         # Without a date, two sources may be telling of two events.
         source = "" if re.match(r"\d{4}-\d\d-\d\d", row["effective"]) else row["source"]
-        front = sorted(raw.replace("\r", "") for key, raw in read_front(row["text"])[0]
-                       if key not in ("id", "created", "updated"))
+        entries, _, clear = read_front(row["text"])
+        subject_id = identity(named(row["text"], "subject_id")) if clear else ""
+        if any(key == "subject_id" and "#" in raw for key, raw in entries):
+            subject_id = ""
+        front = sorted(raw.replace("\r", "") for key, raw in entries
+                       if key not in ("id", "created", "updated") and not (key == "subject_id" and subject_id))
+        if subject_id:
+            front.append(("subject_id", subject_id))
         groups.setdefault((*(row[name] for name in ("label", "kind", "scope", "effective", "context")), subject,
                            source, about, *front, normalise(body_of(row["text"]))), []).append(row)
     merged = superseded = queued = 0
