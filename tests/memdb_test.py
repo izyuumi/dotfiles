@@ -583,6 +583,25 @@ class Refusals(Case):
             with self.subTest(value=value):
                 self.add(value)
 
+    def test_format_boundaries_are_local(self):
+        with self.loaded() as memdb:
+            for mark in ("\ufeff", "👩\u200d👧"):
+                self.assertFalse(memdb.prohibited(mark + " see task-2027-01-02-weekly-plan-review"))
+            for value in ("password=" + "ab12" * 3, "4111" + "1111" * 3, "ak" + "ia" + "abcd" * 4):
+                with self.subTest(length=len(value)):
+                    self.assertTrue(memdb.prohibited("word\u200b" + value[:4] + "\u2060" + value[4:] + "\u200bword"))
+            for mark in "İı":
+                self.assertTrue(memdb.prohibited(mark + "123 Sample Street, Exampleton, CA 90000" + mark))
+
+    def test_repeated_labels_and_jwt(self):
+        with self.loaded() as memdb:
+            self.assertTrue(memdb.prohibited("token:abc-token: " + "a1" * 5))
+            for prefix in ("eyJ-", "token:"):
+                with self.subTest(prefix=prefix):
+                    start = time.process_time()
+                    self.assertFalse(memdb.prohibited(prefix * 9000))
+                    self.assertLess(time.process_time() - start, 0.5)
+
     def test_followup_boundaries(self):
         token = SECRETS["token"][0]
         with self.loaded() as memdb:
@@ -1542,6 +1561,20 @@ class Dedup(Case):
         self.run_("dedup")
         self.assertIn(" merged=0 superseded=0 queued=0 ", self.out)
         self.run_("verify")
+
+    def test_subject_comments_distinguish_pages(self):
+        for name in ("Smith", "Jones"):
+            self.write("World/%s.md" % name, '---\nsubject_id: bob # %s\ntitle: T\nvalid_from: 2027-01-01\n---\nSame\n' % name)
+        self.run_("migrate")
+        self.run_("dedup")
+        self.assertIn("merged=0 superseded=0 queued=1", self.out)
+
+    def test_quoted_marker_ids_merge(self):
+        for n, name in enumerate(("!bob", " !bob ")):
+            self.write("World/%d.md" % n, '---\nid: "%s"\ntitle: T\nvalid_from: 2027-01-01\n---\nSame\n' % name)
+        self.run_("migrate")
+        self.run_("dedup")
+        self.assertIn("merged=1 superseded=1", self.out)
 
     def test_followup_subject_form(self):
         for n, subject in enumerate((" user-A ", "user-A", wide("user-A"))):

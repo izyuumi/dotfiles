@@ -417,20 +417,21 @@ TOKEN = (r"(?:"
          r"|xox[abeprs]-[a-z0-9-]{10,}|(?-i:A[KS]IA[0-9A-Z]{16})|A[KS]IA[a-z0-9]{16}(?![a-z0-9])"
          r"|AIza[a-z0-9_-]{35}|ya29\.[a-z0-9_-]{20,}"
          r"|tskey-[a-z0-9_-]{16,}|whsec_[a-z0-9+/]{20,}|\d{8,10}:[a-z0-9_-]{35}(?![a-z0-9])"
-         r"|eyJ[a-z0-9_-]{5,}\.eyJ[a-z0-9_-]{5,}\.[a-z0-9_-]{5,}"
          r"|bearer\s+[a-z0-9._~+/-]{20,})")
+JWT_HEAD = re.compile(r"(?<![a-z0-9])eyJ[a-z0-9_-]{5,}", re.I | re.ASCII)
+JWT_TAIL = re.compile(r"\.eyJ[a-z0-9_-]{5,}\.[a-z0-9_-]{5,}", re.I | re.ASCII)
+MIXED = re.compile(LABEL + r"(?=[^\s\"'`,;|)]{8})", re.I)
 SK = r"sk-[a-z0-9_-]{20,}"
 BOUNDARY = r"(?<![a-z0-9])"
 RULES = [
     ("private-key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY|AGE-SECRET-KEY-1"),
     ("token", r"(?<=[a-z0-9+.-])://[^\s/:@]+:[^\s/@]+@"),
-    ("token", LABEL + r"(?=\S*\d)(?=\S*[a-z])[^\s\"'`,;|)]{8,}"),
     # Letters only is a key too if it is longer than words are.
     ("token", LABEL + r"[a-z+/=]{24,}(?![a-z0-9])"),
     # A full US address: number, street, then state and ZIP close by.
-    ("address", r"(?<![a-z0-9])\d{1,6}[a-z]?(?: +[nsew]\.?)?(?: +\w[\w.'-]*){1,5} +"
+    ("address", r"(?a:(?<![a-z0-9]))\d{1,6}[a-z]?(?: +[nsew]\.?)?(?: +\w[\w.'-]*){1,5} +"
                 r"(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|court|ct|place|pl|way|terrace|ter"
-                r"|parkway|pkwy|highway|hwy|circle|cir|square|sq)(?![a-z0-9])[\s\S]{0,80}?(?<![a-z0-9])" + US_STATE + r"\d{5}(?![a-z0-9])"),
+                r"|parkway|pkwy|highway|hwy|circle|cir|square|sq)(?a:(?![a-z0-9]))[\s\S]{0,80}?(?a:(?<![a-z0-9]))" + US_STATE + r"\d{5}(?a:(?![a-z0-9]))"),
 ]
 RULES = [(name, re.compile(pattern, re.I)) for name, pattern in RULES]
 # Only the groupings and prefixes that issuers use, so timestamps, IDs and floats are not candidates.
@@ -462,12 +463,24 @@ def luhn(digits):
     return sum(d // 10 + d % 10 for d in doubled) % 10 == 0
 
 
-def token_hits(text, boundary):
+def token_hits(text):
+    # A failed suffix lacks a digit or letter through the next whitespace.
+    checked = 0
+    for match in MIXED.finditer(text):
+        if match.end() < checked:
+            continue
+        run = re.compile(r"\S+").match(text, match.end())
+        checked = run.end()
+        if re.search(r"\d", run.group()) and re.search("[a-z]", run.group(), re.I):
+            yield match.start(), "token"
+    for match in JWT_HEAD.finditer(text):
+        if JWT_TAIL.match(text, match.end()):
+            yield match.start(), "token"
     # Consume the entire run once. A later sk- in a digit-free run cannot match either.
-    for match in re.finditer(boundary + SK, text, re.I | re.ASCII):
+    for match in re.finditer(BOUNDARY + SK, text, re.I | re.ASCII):
         if re.search("[0-9]", match.group()):
             yield match.start(), "token"
-    for match in re.finditer(boundary + TOKEN, text, re.I | re.ASCII):
+    for match in re.finditer(BOUNDARY + TOKEN, text, re.I | re.ASCII):
         yield match.start(), "token"
 
 
@@ -482,14 +495,39 @@ def prohibited(text):
     if stripped != text:
         joined = "\n".join(line.translate(SPACED) for line in stripped.split("\n"))
         hits.update(found_in(joined))
-        for n, (before, after) in enumerate(zip(spaced.split("\n"), joined.split("\n")), 1):
-            if before != after and any(token_hits(after, "")):
-                hits.add((n, "token"))
+        for n, line in enumerate(text.split("\n"), 1):
+            if line == line.translate(FORMAT):
+                continue
+            # Restore only real boundaries. Separate nearby cuts so a split token stays joined.
+            clean = line.translate(FORMAT).translate(SPACED)
+            cuts, pos = set(), 0
+            for char in line:
+                if ord(char) in FORMAT:
+                    cuts.add(pos)
+                else:
+                    pos += 1
+            # Check both ends together for fixed-length cards and AWS IDs.
+            for cut in cuts:
+                for size in (14, 15, 16, 17, 19, 20):
+                    if cut + size in cuts:
+                        for _, rule in found_in(clean[cut:cut + size]):
+                            hits.add((n, rule))
+            # Restore separated boundaries in batches without truncating words.
+            # shortcut: cuts 256 characters apart share a pass, extend for longer split credentials.
+            for offset in {cut % 256 for cut in cuts}:
+                parts, start = [], 0
+                for cut in range(offset, len(clean) + 1, 256):
+                    if cut in cuts:
+                        parts.append(clean[start:cut])
+                        start = cut
+                parts.append(clean[start:])
+                for _, rule in found_in(" ".join(parts)):
+                    hits.add((n, rule))
     return sorted(hits)
 
 
 def found_in(text):
-    hits = list(token_hits(text, BOUNDARY))
+    hits = list(token_hits(text))
     hits += [(match.start(), name) for name, rule in RULES for match in rule.finditer(text)]
     hits += [(m.start(), "card") for m in CARD.finditer(text) if luhn(re.sub(r"\D", "", m.group()))]
     hits += [(match.start(), "address") for match in ADDRESS.finditer(text)]
@@ -497,6 +535,8 @@ def found_in(text):
         if STREET.search(text[max(0, match.start() - 100):match.start()]) \
                 or STREET.search(text[match.end():match.end() + 100]):
             hits.append((match.start(), "address"))
+    if "\n" not in text:
+        return {(1, name) for _, name in hits}
     return {(text.count("\n", 0, start) + 1, name) for start, name in hits}
 
 
@@ -1237,6 +1277,8 @@ def dedup(db):
         source = "" if re.match(r"\d{4}-\d\d-\d\d", row["effective"]) else row["source"]
         entries, _, clear = read_front(row["text"])
         subject_id = identity(named(row["text"], "subject_id")) if clear else ""
+        if any(key == "subject_id" and "#" in raw for key, raw in entries):
+            subject_id = ""
         front = sorted(raw.replace("\r", "") for key, raw in entries
                        if key not in ("id", "created", "updated") and not (key == "subject_id" and subject_id))
         if subject_id:
