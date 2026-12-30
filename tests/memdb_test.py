@@ -594,11 +594,16 @@ class Refusals(Case):
 
     def test_split_address_between_joined_words(self):
         with self.loaded() as memdb:
-            for street, code in (("Str|eet", "90000"), ("Street", "900|00"), ("Str|eet", "9|00|00")):
-                text = "fine\nword|123 Sample %s, Exampleton, CA %s|word" % (street, code)
-                for mark in ("\u200b", "\u2060", "\ufeff"):
-                    with self.subTest(text=text, mark=hex(ord(mark))):
-                        self.assertIn((2, "address"), memdb.prohibited(text.replace("|", mark)))
+            for address in ("123 Sample Street, Exampleton, CA 90000", "123 4-H Road, Exampleton, CA 90000"):
+                for before in ("word", "line2"):
+                    for after in ("word", "2 words"):
+                        for cut in range(1, len(address)):
+                            text = "fine\n%s|%s|%s|%s" % (before, address[:cut], address[cut:], after)
+                            with self.subTest(text=text):
+                                self.assertIn((2, "address"), memdb.prohibited(text.replace("|", "\u200b")))
+            for mark in ("\u2060", "\ufeff"):
+                text = "word|123 Sample Str|eet, Exampleton, CA 9|00|00|word".replace("|", mark)
+                self.assertEqual(memdb.prohibited(text), [(1, "address")])
             self.assertEqual(memdb.prohibited("see\u200b2027 plan\u200b12-25 for v\u200b3"), [])
 
     def test_non_ascii_joiners_are_fast(self):
@@ -1715,13 +1720,28 @@ class Queue(Case):
         self.assertTrue(self.err.endswith("--reason ... --confirm\n"), self.err)
         self.assertEqual(self.dump(), dump)
         self.run_("queue", "settle", 2, "--owner", "--reason", "r")
-        self.run_("queue", "settle", 3, "--confirm", "--reason", "r", "--actor", "nightly", code=1)
-        self.assertIn("no open item 3", self.err)
+        for how in (["--confirm", "--actor", "nightly"], ["--owner"]):
+            self.run_("queue", "settle", 3, *how, "--reason", "r", code=1)
+            self.assertIn("no open item 3", self.err)
+        self.run_("queue", "settle", 3, "--confirm", "--reason", "r", "--actor", "Private note\nmore", code=1)
+        self.assertTrue(self.err.endswith("--reason ... --confirm --actor ...\n"), self.err)
+        self.assertNotIn("Private", self.err)
         self.run_("queue", "settle", 3, "--confirm", "--reason", "r", code=1)
         self.assertIn("item 2.", self.err)
         self.run_("queue", "settle", 2, "--confirm", "--reason", "r")
         self.run_("queue", "settle", 3, "--confirm", "--reason", "r", code=1)
         self.assertIn("no open item 3", self.err)
+
+    def test_memory_id_equal_to_an_item_of_the_owner(self):
+        self.add("Live text.")
+        for name in "ab":
+            self.write("Knowledge/Entities/%s.md" % name, page("disputed", "body " + name, title=name))
+        self.run_("migrate")
+        self.run_("queue", "settle", 2, "--owner", "--reason", "r")
+        self.assertEqual(self.run_("queue", "list"), "item 1 (held): memory 2 \u2014 a\n")
+        self.run_("queue", "settle", 2, "--confirm", "--reason", "r", "--actor", "nightly", code=1)
+        self.assertEqual(self.err, "memdb: item 2 is waiting for the owner. 2 is also a memory ID. Open item for memory 2:"
+                                   " item 1. Run: memdb queue settle 1 --reason ... --confirm --actor nightly\n")
 
     def test_memory_id_in_several_items(self):
         for value in ("up", "down", "left"):

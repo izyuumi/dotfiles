@@ -17,7 +17,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import sqlite3
 import stat
 import sys
@@ -517,8 +516,18 @@ def prohibited(text):
         # Keep multiline context for labels. Batch distant cuts without truncating words.
         # shortcut: cuts 256 characters apart share a pass, extend for longer split credentials.
         groups = [[cut for cut in range(offset, len(joined), 256) if cut in cuts] for offset in {cut % 256 for cut in cuts}]
-        # Both ends of a US address at once: cuts between a digit and anything else. One inside its street or ZIP stays closed.
-        groups.append([cut for cut in cuts if joined[cut - 1].isdigit() != joined[cut].isdigit()])
+        # Both ends of a US address at once, while a cut inside its street or ZIP stays closed: cuts between a letter and
+        # a digit, and between digits after a word like "line2" or a whole ZIP.
+        ends, last = [], 0
+        for cut in cuts:
+            left, right = joined[cut - 1], joined[cut]
+            if (left.isalpha() and right.isdigit() or left.isdigit() and right.isalpha()
+                    or left.isdigit() and right.isdigit() and (
+                        re.search(r"[a-z]\d+\Z", joined[max(last, cut - 20):cut], re.I)
+                        or re.search(r"(?<!\d)\d{5}\Z", joined[max(0, cut - 6):cut]))):
+                ends.append(cut)
+            last = cut
+        groups.append(ends)
         for group in groups:
             parts, start = [], 0
             for cut in group:
@@ -1403,20 +1412,20 @@ def cmd_queue_list(args):
     return 0
 
 
-def no_item(db, args, decision):
-    """Why args.item cannot be settled. A memory ID gets the right command, never a decision."""
-    # The nightly review cannot decide the owner's items, so it is not sent to one.
+def item_hint(db, args, decision):
+    """The open items that hold memory args.item, and the command for them, or an empty string."""
+    # Do not name an item of the owner to someone who cannot decide it, or to hand it over again.
     items = [row["id"] for row in db.execute(
-        "SELECT id FROM queue WHERE ? IN (a, b) AND (state = 'open' OR state = 'owner' AND ? != 'nightly') ORDER BY id",
-        (args.item, args.actor))]
+        "SELECT id FROM queue WHERE ? IN (a, b) AND (state = 'open' OR state = 'owner' AND ?) ORDER BY id",
+        (args.item, args.actor != "nightly" and decision != "owner"))]
     if not items:
-        return Fail("no open item %d" % args.item)
+        return ""
     how = "--supersede %d --by %d" % (args.supersede, args.by) if decision == "supersede" else "--" + decision
-    if args.actor != "owner":
-        how += " --actor " + shlex.quote(args.actor)
-    return Fail("%d is a memory ID, not a queue item. Open item%s for memory %d: %s. Run: memdb queue settle %s --reason ... %s" % (
-        args.item, "s" if len(items) > 1 else "", args.item, ", ".join("item %d" % i for i in items),
-        items[0] if len(items) == 1 else "ITEM", how))
+    # Any other actor could be private text passed by mistake.
+    how += {"owner": "", "nightly": " --actor nightly"}.get(args.actor, " --actor ...")
+    return " a memory ID%%s. Open item%s for memory %d: %s. Run: memdb queue settle %s --reason ... %s" % (
+        "s" if len(items) > 1 else "", args.item, ", ".join("item %d" % i for i in items),
+        items[0] if len(items) == 1 else "ITEM", how)
 
 
 def cmd_queue_settle(args):
@@ -1432,9 +1441,12 @@ def cmd_queue_settle(args):
         with transaction(db):
             item = db.execute("SELECT * FROM queue WHERE id = ?", (args.item,)).fetchone()
             if not item or item["state"] == "settled":
-                raise no_item(db, args, decision)
+                hint = item_hint(db, args, decision)
+                raise Fail("%d is%s" % (args.item, hint % ", not a queue item") if hint else "no open item %d" % args.item)
             if item["state"] == "owner" and (args.actor == "nightly" or decision == "owner"):
-                raise Fail("item %d is waiting for the owner" % args.item)
+                hint = item_hint(db, args, decision)
+                raise Fail("item %d is waiting for the owner" % args.item
+                           + (". %d is also%s" % (args.item, hint % "") if hint else ""))
             if any(i and record(db, i)["status"] == "superseded" for i in (item["a"], item["b"])):
                 raise Fail("a record of item %d is already superseded" % args.item)
             if decision in ("confirm", "retire") and item["kind"] != "held":
