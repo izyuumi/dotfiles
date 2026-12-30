@@ -295,6 +295,88 @@ class Import(Case):
         self.assertEqual(self.sql("SELECT count(*) FROM queue"), [(len(starts["held"]) + 3,)])
         self.run_("verify")
 
+    def test_metadata_is_understood_or_held(self):
+        front = lambda *lines: "---\n%s\n---\n\nBody.\n" % "\n".join(lines)
+        pages = {
+            "held indented": front("  title: held indented", "  status: disputed"),
+            "held tab": front("\ttitle: held tab", "\tstatus: disputed"),
+            "held quoted": front('"epistemic_status": disputed'),
+            "held single": front("'epistemic_status': 'Unverified' # x"),
+            "held dash": front("epistemic-status: disputed"),
+            "held space": front("epistemic status: disputed"),
+            "held list": front("epistemic_status: [disputed]"),
+            "held block": front("epistemic_status:", "  - disputed"),
+            "held words": front("epistemic_status: reported_disputed"),
+            "held twice": front("epistemic_status: explicit", '"epistemic_status": disputed'),
+            "held repeated title": front("title: held repeated title", "title: held repeated title"),
+            "held uneven": front("  type: entity", "status: disputed"),
+            "held nested": front("review:", "  status: disputed"),
+            "held flow": front("review: {status: disputed}"),
+            "held whole flow": front("{status: disputed}"),
+            "held merge": front("<<: *other"),
+            "held escape": front('"st\\u0061tus": disputed'),
+            "held no space": front("status:disputed"),
+            "held return": front("type: entity\rstatus: disputed"),
+            "held late": "\n" + front("status: disputed"),
+            "held shifted": " ---\n status: disputed\n ---\n\nBody.\n",
+            "live indented": front("  title: live indented", "  status: current", "  tags:", "    - x"),
+            "live quoted": front('"status": "current"', '"epistemic_status": explicit_and_repeated'),
+            "live lists": front("status: current", "tags:", "- x", "", "# a comment", "Related pages: none"),
+        }
+        for name, text in pages.items():
+            self.write("Knowledge/Entities/%s.md" % name, text)
+        for name, text in (("held note", "Imported summary, disputed."), ("held note 2", "Unverified!"),
+                           ("live note", "The undisputed winner.")):
+            self.write("memory/%s.md" % name, text, self.workspace)
+        self.run_("migrate")
+        for label, state in self.sql("SELECT label, status FROM memories"):
+            with self.subTest(label=label):
+                self.assertEqual(state, label.split(" ")[0])
+        for name, text in pages.items():
+            self.assertEqual((self.paios / "Knowledge/Entities" / (name + ".md")).read_bytes(), text.encode())
+        # Once confirmed, no page with a readable front matter says otherwise.
+        for item, ident in self.sql("SELECT id, a FROM queue"):
+            self.run_("queue", "settle", item, "--confirm", "--reason", "checked")
+        for name in pages:
+            if name not in ("held late", "held shifted", "held return"):
+                shown = (self.paios / "Knowledge/Entities" / (name + ".md")).read_text()
+                with self.subTest(name=name):
+                    self.assertNotRegex(shown.lower(), "disputed|unverified")
+        self.run_("verify")
+
+    def test_confirming_reconciles_the_deciding_marker(self):
+        text = page(epistemic_status="unverified", id="x")
+        source = self.write("Knowledge/Entities/a.md", text)
+        self.run_("migrate")
+        self.run_("queue", "settle", 1, "--confirm", "--reason", "checked")
+        self.assertEqual(source.read_text(), text.replace("unverified", "confirmed"))
+        self.assertEqual(self.body(1), text.encode())
+        # A page that is indented as a whole stays so.
+        text = "---\n  id: y\n  status: disputed\n---\n\nBody.\n"
+        for path in (self.state, self.paios, self.workspace):
+            shutil.rmtree(path)
+            path.mkdir()
+        source = self.write("Knowledge/Entities/a.md", text)
+        self.run_("migrate")
+        self.run_("queue", "settle", 1, "--confirm", "--reason", "checked")
+        self.assertEqual(source.read_text(), text.replace("disputed", "current"))
+
+    def test_verify_checks_the_evidence_files(self):
+        self.standard()
+        self.run_("migrate")
+        ledger, note = self.paios / "Learning/Corrections.md", self.workspace / "memory/top.md"
+        ledger.write_text(CORRECTIONS + "\n\n## 2027-03-01 more\n\ntext\n")
+        self.run_("verify")
+        for path in (ledger, note):
+            data = path.read_bytes()
+            path.unlink()
+            self.run_("verify", code=1)
+            self.assertIn(path.name + ": missing since import", self.err)
+            path.write_bytes(data)
+        note.write_text("changed")
+        self.run_("verify", code=1)
+        self.assertIn("memory/top.md: changed since import", self.err)
+
     def test_dry_run_writes_nothing(self):
         self.standard()
         before = self.tree()
@@ -799,6 +881,131 @@ class Views(Case):
         self.add("two", "Two", "fact", "--path", "Knowledge/Entities/One.md", "--supersedes", first)
         self.assertIn("two", (self.paios / "Knowledge/Entities/One.md").read_text())
 
+    def shown(self, rel):
+        return (self.paios / rel).read_text()
+
+    def test_page_id_survives_every_revision(self):
+        text = page(id="stable", body="First.")
+        self.add(text, "T", "preference", "--path", "World/A.md")
+        self.assertEqual(self.shown("World/A.md"), text)
+        self.assertIn("origin_id: stable\n", self.run_("get", 1))
+        self.add(text.replace("First", "Second"), "T", "preference", "--supersedes", 1)
+        self.assertEqual(self.shown("World/A.md"), text.replace("First", "Second"))
+        self.add(page(id="other", body="Third."), "T", "preference", "--supersedes", 2, "--path", "World/B.md")
+        self.assertIn("\nid: stable\n", self.shown("World/B.md"))
+        self.add("Fourth.", "T", "preference", "--supersedes", 3)
+        self.assertIn("\nid: stable\n", self.shown("World/B.md"))
+        self.assertEqual(self.sql("SELECT DISTINCT origin_id FROM memories"), [("stable",)])
+        self.run_("verify")
+
+    def test_generated_page_can_be_revised_as_a_whole(self):
+        self.add("First.", "T", "fact", "--path", "World/A.md")
+        for ident in (1, 2):
+            whole = self.shown("World/A.md")
+            self.assertIn("\nmemdb_id: %d\n" % ident, whole)
+            self.add(whole + "More.\n", "T", "fact", "--supersedes", ident)
+            self.assertIn("\nid: memdb-1\n", self.shown("World/A.md"))
+            self.assertIn("\nmemdb_id: %d\n" % (ident + 1), self.shown("World/A.md"))
+        self.add(self.shown("World/A.md") + "Moved.\n", "T", "fact", "--supersedes", 3, "--path", "World/B.md")
+        self.assertIn("\nid: memdb-1\n", self.shown("World/B.md"))
+        self.assertIn("\nmemdb_id: 4\n", self.shown("World/B.md"))
+        self.run_("verify")
+
+    def test_secret_shaped_page_id_is_refused(self):
+        first, last = SECRETS["token"][0][:10], SECRETS["token"][0][10:]
+        self.run_("add", "--kind", "fact", "--label", "L", "--source", "s", code=1,
+                  stdin=page(**{"id": first + last}))
+        self.assertNotIn(last, self.err)
+
+    def test_page_returns_to_a_former_path(self):
+        self.add("one", "T", "fact", "--path", "World/A.md")
+        self.add("two", "T", "fact", "--supersedes", 1, "--path", "World/B.md")
+        self.assertIn("[[World/B]]", self.shown("World/A.md"))
+        self.add("three", "T", "fact", "--supersedes", 2, "--path", "World/A.md")
+        self.assertIn("three", self.shown("World/A.md"))
+        self.assertIn("[[World/A]]", self.shown("World/B.md"))
+        self.add("four", "T", "fact", "--supersedes", 3, "--path", "World/B.md")
+        self.assertIn("four", self.shown("World/B.md"))
+        self.assertIn("[[World/B]]", self.shown("World/A.md"))
+        self.add("five", "T", "fact", "--supersedes", 4)
+        self.assertIn("five", self.shown("World/B.md"))
+        self.run_("verify")
+
+    def test_former_path_that_was_edited_is_refused_before_saving(self):
+        self.add("one", "T", "fact", "--path", "World/A.md")
+        self.add("two", "T", "fact", "--supersedes", 1, "--path", "World/B.md")
+        self.replace(self.paios / "World/A.md", "my edit")
+        dump = self.dump()
+        self.run_("add", "--kind", "fact", "--label", "T", "--source", "s", "--supersedes", 2, "--path", "World/A.md",
+                  stdin="three", code=1)
+        self.assertEqual((self.dump(), self.shown("World/A.md")), (dump, "my edit"))
+
+    def test_no_redirect_to_a_page_that_was_not_published(self):
+        self.add("one", "T", "fact", "--path", "World/A.md")
+        before = self.shown("World/A.md")
+        with self.loaded() as memdb:
+            exchange = memdb.exchange
+
+            def full(staged, key, *args):
+                if key.endswith("World/B.md"):
+                    raise OSError(28, "No space left on device")
+                return exchange(staged, key, *args)
+            memdb.exchange = full
+            memdb.run("add", "--kind", "fact", "--label", "T", "--source", "s", "--supersedes", 1,
+                      "--path", "World/B.md", stdin="two", code=3)
+        self.assertEqual(self.shown("World/A.md"), before)
+        self.run_("render")
+        self.assertIn("[[World/B]]", self.shown("World/A.md"))
+        self.assertIn("two", self.shown("World/B.md"))
+        self.run_("verify")
+
+    def test_new_files_come_before_redirects_and_removals(self):
+        self.add("one", "T", "fact", "--path", "World/A.md")
+        with self.loaded() as memdb:
+            exchange, order = memdb.exchange, []
+            memdb.exchange = lambda staged, key, *args: (order.append(key), exchange(staged, key, *args))
+            memdb.run("add", "--kind", "fact", "--label", "T", "--source", "s", "--supersedes", 1,
+                      "--path", "World/B.md", stdin="two")
+        self.assertLess(order.index("paios:World/B.md"), order.index("paios:World/A.md"))
+        self.assertLess(order.index("state:current/2.md"), order.index("state:current/1.md"))
+
+    def test_edit_equal_to_another_page_survives_a_crash(self):
+        for name in "AB":
+            self.add("text " + name, name, "fact", "--path", "World/%s.md" % name)
+        a, b = self.paios / "World/A.md", self.paios / "World/B.md"
+
+        class Crash(BaseException):
+            pass
+
+        def crash(*args):
+            raise Crash
+        with self.loaded() as memdb:
+            db = memdb.connect(write=True)
+            self.moves(memdb, lambda: self.replace(a, b.read_text()))
+            memdb.displaced = crash
+            with self.assertRaises(Crash):
+                memdb.publish(db, {"paios:World/A.md": (1, b"new")})
+            db.close()
+        self.run_("render", code=3)
+        kept, = (self.state / "rescued").iterdir()
+        self.assertEqual(kept.read_text(), b.read_text())
+
+    def test_crash_just_before_or_after_the_swap_leaves_nothing(self):
+        self.add("text", "A", "fact", "--path", "World/A.md")
+        for name in ("move", "displaced"):
+            with self.subTest(before=name), self.loaded() as memdb:
+                db = memdb.connect(write=True)
+                setattr(memdb, name, mock.Mock(side_effect=KeyboardInterrupt))
+                with self.assertRaises(KeyboardInterrupt):
+                    memdb.publish(db, {"paios:World/A.md": (1, b"new")})
+                db.close()
+            self.assertEqual(len(list((self.state / "staging").iterdir())), 1)
+            (self.state / "generation").write_text("0")
+            self.run_("render")
+            self.assertEqual(list((self.state / "staging").iterdir()), [])
+            self.assertIn("text", self.shown("World/A.md"))
+            self.run_("verify")
+
     def test_unsafe_paths_are_refused(self):
         outside = self.home / "outside"
         outside.mkdir()
@@ -951,8 +1158,8 @@ class Views(Case):
         self.run_("migrate")
         staging = self.state / "staging"
         self.write("part-1", "half a fi", staging)
-        self.write("swap-1", PAGE, staging)
-        self.write("swap-2", "an edit displaced just before the crash", staging)
+        self.write("swap-%s-%s-1" % (hashlib.sha256(PAGE.encode()).hexdigest(), "0" * 64), PAGE, staging)
+        self.write("swap-%s-%s-2" % ("0" * 64, "1" * 64), "an edit displaced just before the crash", staging)
         self.run_("render", code=3)
         self.assertEqual(list(staging.iterdir()), [])
         kept, = (self.state / "rescued").iterdir()
@@ -1024,7 +1231,9 @@ class Dedup(Case):
         for one, two in (
                 ("Drink tea in the morning.", "Drink tea in the morning."),
                 ("Drink  tea in the morning. ", "Drink tea in the morning.\n"),
-                ("* Drink tea\n* Eat rice", "- Drink tea\n\n- Eat rice"),
+                ("* Drink tea\n* Eat rice", "- Drink tea\n- Eat rice"),
+                ("Drink tea\n\n\n\nEat rice", "\nDrink tea\n \nEat rice\n\n"),
+                ("- Drink\n  * tea  now ", "- Drink\n  - tea now"),
                 ("Drink **tea** now, **朝**に", "Drink tea now, 朝に"),
                 ("\u304c\u3059", "\u304b\u3099\u3059")):
             with self.subTest(one=one):
@@ -1047,12 +1256,19 @@ class Dedup(Case):
                 ("The name is __init__ in the file", "The name is init in the file"),
                 ("Change notable things quickly", "Change no table things quickly"),
                 ("Say Yes to the offer at once", "Say yes to the offer at once"),
+                ("- Weekdays\n- No calls\n- Weekends", "- Weekdays\n  - No calls\n- Weekends"),
+                ("- Weekdays\n\t- No calls\n- Weekends", "- Weekdays\n  - No calls\n- Weekends"),
+                ("-   Weekdays\n  - No calls at all", "- Weekdays\n  - No calls at all"),
+                ("Weekdays only\n\nNo calls at all", "Weekdays only\nNo calls at all"),
+                ("Type this\n\n    a  b\n\nand go", "Type this\n\n    a b\n\nand go"),
+                ("Type `**a**` in the search field", "Type `a` in the search field"),
                 ("Run this\n```\na  b\n```\nand go", "Run this\n```\na b\n```\nand go")):
             with self.subTest(one=one):
                 self.assertEqual(self.pair(one, two), (2, 1))
 
     def test_unrelated_text_is_not_queued(self):
-        self.assertEqual(self.pair("Drinks green tea in the morning.", "Bicycle needs a new front tyre."), (2, 0))
+        self.assertEqual(self.pair("Drinks green tea in the morning.", "Bicycle needs a new front tyre.", title="U"),
+                         (2, 0))
 
     def test_any_other_difference_is_queued(self):
         text = "Always confirm before sending."
@@ -1068,10 +1284,57 @@ class Dedup(Case):
         self.run_("dedup")
         self.assertIn("merged=0 superseded=0 queued=1", self.out)
 
+    def test_undated_records_merge_only_within_one_source(self):
+        text = "Replaced the front tyre."
+        for source, effective in (("ticket 1", ""), ("ticket 2", ""), ("ticket 2", "")):
+            self.run_("add", "--kind", "event", "--label", "Tyre", "--source", source, "--effective", effective,
+                      stdin=text + "\n" * len(self.sql("SELECT 1 FROM memories") if self.state.exists() else ()))
+        self.run_("dedup")
+        self.assertIn("merged=1 superseded=1 queued=1", self.out)
+        self.assertEqual(self.sql("SELECT a, b FROM queue"), [(1, 2)])
+
+    def test_a_date_that_is_not_one_is_no_period(self):
+        for name in "ab":
+            self.write("Knowledge/Entities/%s.md" % name, page(title="T", valid_from="unknown", id=None))
+        self.run_("migrate")
+        self.run_("dedup")
+        self.assertIn("superseded=0 queued=1", self.out)
+
+    def test_different_answers_to_one_question_are_queued(self):
+        def ask(text, *args, kind="preference", label="Fish?"):
+            return self.add(text, label, kind, "--effective", "2027-01-01", *args)
+        ask("Yes", "--subject", "user")
+        ask("No", "--subject", "user")
+        ask("Maybe", "--subject", "guest")
+        ask("Never", "--subject", "user", label="Meat?")
+        ask("Sometimes", "--subject", "user", "--scope", "travel")
+        ask("Blue lamp", kind="fact")
+        ask("Red door", kind="fact")
+        ask("Went north", "--subject", "bus", kind="correction")
+        ask("Goes south", "--subject", "bus", kind="correction")
+        index = (self.workspace / "MEMORY.md").read_text()
+        self.run_("dedup")
+        self.assertEqual(self.sql("SELECT a, b FROM queue"), [(1, 2)])
+        said = "unsettled conflict with ID %d"
+        for ident in (1, 2):
+            other = said % (3 - ident)
+            self.assertIn(other, self.run_("get", ident).split("\n\n")[0])
+            self.assertIn(other, (self.state / ("current/%d.md" % ident)).read_text())
+            self.assertIn(other, self.run_("search", "fish").splitlines()[ident - 1])
+        self.assertNotIn("unsettled", self.run_("get", 3))
+        self.assertEqual((self.workspace / "MEMORY.md").read_text(), index)
+        self.run_("queue", "settle", 1, "--owner", "--reason", "r")
+        self.assertIn(said % 2, self.run_("get", 1))
+        self.run_("verify")
+        self.run_("queue", "settle", 1, "--keep-both", "--reason", "r")
+        self.assertNotIn("unsettled", self.run_("get", 1) + self.run_("search", "fish"))
+        self.assertNotIn("unsettled", (self.state / "current/1.md").read_text())
+        self.run_("verify")
+
     def test_winner_order(self):
         text = "Always confirm before sending."
         for name in "ab":
-            self.write("Knowledge/Preferences/%s.md" % name, page("disputed", text, title="T"))
+            self.write("Knowledge/Preferences/%s.md" % name, page("disputed", text, title="T", valid_from="2027-01-01"))
         self.run_("migrate")
         self.run_("queue", "settle", 2, "--confirm", "--reason", "checked")
         for confidence in (0.5, 0.8):
@@ -1162,6 +1425,43 @@ class Queue(Case):
         self.assertIn("status: superseded", retired)
         self.assertNotIn("body b", retired)
         self.run_("verify")
+
+    def test_leaving_the_live_set_closes_every_other_item(self):
+        text = "Always confirm before sending."
+        for how in (["--retire"], ["--supersede", 1, "--by", 3]):
+            for path in (self.state, self.paios, self.workspace):
+                shutil.rmtree(path, ignore_errors=True)
+                path.mkdir(parents=True)
+            self.write("Knowledge/Entities/a.md", page("disputed", text, title="A"))
+            for name in "bc":
+                self.write("Knowledge/Entities/%s.md" % name, page(body=text, title=name))
+            self.run_("migrate")
+            self.run_("dedup")
+            self.assertEqual(self.sql("SELECT a, b FROM queue"), [(1, None), (1, 2), (1, 3), (2, 3)])
+            self.run_("queue", "settle", 3, "--owner", "--reason", "r")
+            self.run_("queue", "settle", 1, *how, "--reason", "why", "--actor", "nightly")
+            self.assertEqual([state for state, in self.sql("SELECT state FROM queue ORDER BY id")],
+                             ["settled", "settled", "settled", "open"])
+            record = self.sql("SELECT status, superseded_by, reason FROM memories WHERE id = 1")
+            for item in (2, 3):
+                self.run_("queue", "settle", item, "--supersede", 1, "--by", item, "--reason", "r", code=1)
+            self.assertEqual(self.sql("SELECT status, superseded_by, reason FROM memories WHERE id = 1"), record)
+            self.assertNotIn("unsettled conflict with ID 1", self.run_("get", 2))
+            self.run_("verify")
+
+    def test_superseded_record_is_not_decided_again(self):
+        # Items reopened behind memdb's back, as an older version could leave them.
+        self.conflicts(1)
+        self.write("Knowledge/Entities/h.md", page("disputed"))
+        self.run_("migrate")
+        self.run_("queue", "settle", 1, "--supersede", 1, "--by", 2, "--reason", "first")
+        self.run_("queue", "settle", 2, "--retire", "--reason", "first")
+        self.sql("UPDATE queue SET state = 'open', decided = ''")
+        dump = self.dump()
+        for item, *how in ((1, "--supersede", 1, "--by", 2), (1, "--keep-both"), (1, "--owner"),
+                           (2, "--confirm"), (2, "--retire"), (2, "--owner")):
+            self.run_("queue", "settle", item, *how, "--reason", "second", code=1)
+        self.assertEqual(self.dump(), dump)
 
     def test_owner_items_reach_the_review_page(self):
         self.conflicts(2)
@@ -1277,31 +1577,84 @@ class Schedule(Case):
         self.assertIn("deferred", self.out)
         self.assertFalse(view.exists())
 
-    def test_clock_reaching_the_brief_rolls_back(self):
-        self.add("x", "A label", "fact", "--confidence", 0.5)
-        for stale in (False, True):
-            if stale:  # the 05:10 recovery branch
-                (self.state / "last-dedup").write_text("2027-03-10")
-                (self.state / "generation").write_text("0")
-                (self.state / "current/2.md").unlink()
-            # Without times: the rolled-back transaction touches the state dir.
-            files = lambda: {path: digest for path, (_, digest) in self.tree().items()}
-            dump, tree = self.dump(), files()
-            for late_from in range(1, 9):
-                with self.loaded() as memdb:
-                    calls = []
+    def at(self, memdb, clock):
+        memdb.now = lambda: memdb.datetime.fromisoformat("2027-03-10T%s+09:00" % clock)
 
-                    def now():
+    def test_clock_reaching_the_brief(self):
+        """The clock passes 05:55 during the n-th look at the job state, for every n."""
+        self.add("x", "A label", "fact", "--confidence", 0.5)
+        base = self.home / "base"
+        folders = {"state": self.state, "paios": self.paios, "workspace": self.workspace}
+        for name, folder in folders.items():
+            shutil.copytree(folder, base / name)
+        files = lambda: {path: digest for path, (_, digest) in self.tree().items()
+                         if not path.startswith("base") and "memory.sqlite" not in path}
+        for recovery in (False, True):  # True: the 05:10 run that only repairs views
+            seen = set()
+            for late_from in range(1, 30):
+                for name, folder in folders.items():
+                    shutil.rmtree(folder)
+                    shutil.copytree(base / name, folder)
+                (self.state / "current/2.md").unlink()
+                (self.state / "generation").write_text("0")
+                if recovery:
+                    (self.state / "last-dedup").write_text("2027-03-10")
+                dump, tree = self.dump(), files()
+                with self.loaded() as memdb:
+                    self.at(memdb, "05:54:59")
+                    calls, read = [], memdb.maintenance_state
+
+                    def slow():
                         calls.append(1)
-                        clock = "05:55:02" if len(calls) > late_from else "05:54:59"
-                        return memdb.datetime.fromisoformat("2027-03-10T%s+09:00" % clock)
-                    memdb.now = now
+                        why = read()
+                        if len(calls) == late_from:
+                            self.at(memdb, "06:01:00")
+                        return why
+                    memdb.maintenance_state = slow
                     memdb.run("dedup", "--scheduled")
                 if "morning brief" not in self.out:
                     break
-                self.assertEqual((self.dump(), files()), (dump, tree))
-            # At least the first check, the one under the lock and the one before the commit.
-            self.assertGreaterEqual(late_from, 3)
+                self.assertEqual(self.out.count("\n"), 1)
+                self.assertNotIn("memdb: ", self.err)
+                self.assertEqual((self.state / "last-dedup").exists(), recovery)
+                if "views wait" not in self.out:
+                    self.assertEqual((self.dump(), files()), (dump, tree))
+                    seen.add("rolled back")
+                elif files() == tree:
+                    self.assertIn("deferred", self.out)
+                    seen.add("before the first file")
+                else:
+                    seen.add("between files")
+                self.run_("dedup")
+                self.run_("verify")
+            self.assertEqual(seen, {"rolled back", "before the first file", "between files"})
+
+    def test_scheduled_log_names_nothing(self):
+        early = "2027-03-10T04:30:00+09:00"
+        self.add("words", "Quiet label", "fact", "--path", "World/Quiet Person.md")
+        view = self.paios / "World/Quiet Person.md"
+        view.unlink()
+        view.write_text("my edit")
+        self.run_("dedup", "--scheduled", now=early, code=3)
+        self.assertRegex(self.out, r"^2027-03-10 scanned=2 merged=0 superseded=0 queued=0 errors=1\n$")
+        self.assertIn("1 view(s)", self.err)
+        self.assertNotRegex(self.err, "Quiet|World")
+        self.assertIn("Quiet Person", (self.paios / "Runtime/Memory Review.md").read_text())
+        self.run_("dedup", code=3)
+        self.assertIn("Quiet Person", self.err)
+
+    def test_scheduled_errors_name_nothing(self):
+        with self.loaded() as memdb:
+            self.at(memdb, "04:30:00")
+            errors = (memdb.Fail("World/Quiet Person.md: x"), sqlite3.OperationalError("near Quiet"),
+                      OSError(2, "Quiet", "/Quiet"), ValueError("Quiet"))
+            for place in ("connect", "dedup", "targets", "write_mark"):
+                for error in errors:
+                    with self.subTest(place=place, error=error), mock.patch.object(memdb, place, side_effect=error):
+                        memdb.saved = False
+                        memdb.run("dedup", "--scheduled", code=1 if place in ("connect", "dedup") else 3)
+                        self.assertNotIn("Quiet", self.out + self.err)
+                        self.assertTrue(self.err)
 
     def test_running_maintenance_defers(self):
         now = 1804620600000  # 2027-03-10T04:30:00+09:00
@@ -1341,16 +1694,32 @@ class Schedule(Case):
 
 class Install(Case):
     def install(self, *args, code=0, **env):
-        # A stand-in launchctl that records its arguments, so no real agent is touched.
+        # Stand-ins, so no real agent is touched. A file "loaded" holds how many more times `print` finds the agent
+        # after bootout; "stuck" means for ever.
         tools = self.home / "tools"
         tools.mkdir(exist_ok=True)
-        fake = tools / "launchctl"
-        fake.write_text('#!/bin/bash\necho "$@" >>"$HOME/launchctl.log"\n')
-        fake.chmod(0o755)
+        for name, script in (("sleep", ""), ("launchctl", """
+echo "$@" >>"$HOME/launchctl.log"
+state="$HOME/loaded"
+case "$1" in
+  bootstrap) echo 0 >"$state" ;;
+  bootout) [ "$(cat "$state")" != stuck ] || exit 5; echo "out $(cat "$state")" >"$state" ;;
+  print)
+    [ ! -e "$HOME/broken" ] || { echo "Input/output error" >&2; exit 5; }
+    [ -e "$state" ] || { echo "Could not find service" >&2; exit 113; }
+    read -r word left <"$state"
+    [ "$word" = out ] || exit 0
+    [ "$left" -gt 0 ] || { rm "$state"; echo "Could not find service" >&2; exit 113; }
+    echo "out $((left - 1))" >"$state" ;;
+esac""")):
+            fake = tools / name
+            fake.write_text("#!/bin/bash\n" + script + "\n")
+            fake.chmod(0o755)
         done = subprocess.run([str(BIN / "memdb-install"), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               env={"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % tools,
                                    "DOTFILES_DIR": str(BIN.parent), **env})
-        self.assertEqual(done.returncode, code, done.stderr.decode())
+        self.err = done.stderr.decode()
+        self.assertEqual(done.returncode, code, self.err)
         return done.stdout
 
     def test_print(self):
@@ -1381,6 +1750,26 @@ class Install(Case):
         self.assertFalse(plist.exists())
         self.install("--uninstall")
         self.install("--bogus", code=2)
+
+    def test_agent_that_stays_loaded(self):
+        plist = self.home / "Library/LaunchAgents/com.izyuumi.memdb-dedup.plist"
+        self.write("openclaw.sqlite", "", self.jobs.parent)
+        self.install()
+        # Unloading takes a moment.
+        self.write("loaded", "3", self.home)
+        self.assertIn(b"agent unloaded", self.install("--uninstall"))
+        self.assertFalse(plist.exists())
+        self.install()
+        plist.write_text("the loaded one")
+        for name, text in (("loaded", "stuck"), ("broken", "")):
+            self.write(name, text, self.home)
+            for args in (["--uninstall"], []):
+                with self.subTest(name=name, args=args):
+                    before = (self.home / "launchctl.log").read_text().count("bootstrap")
+                    self.assertNotIn(b"unloaded", self.install(*args, code=1))
+                    self.assertIn("plist is kept", self.err)
+                    self.assertEqual(plist.read_text(), "the loaded one")
+                    self.assertEqual((self.home / "launchctl.log").read_text().count("bootstrap"), before)
 
 
 if __name__ == "__main__":

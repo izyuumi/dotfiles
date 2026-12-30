@@ -63,11 +63,26 @@ print_plist() {
 PLIST
 }
 
+# "Not there" has its own message and exit code. Any other failure of launchctl proves nothing.
+absent() {
+  local out code=0
+  out="$(launchctl print "gui/$UID_NUM/$LABEL" 2>&1)" || code=$?
+  [ "$code" -eq 113 ] || { [ "$code" -ne 0 ] && [[ "$out" == *"Could not find"* ]]; }
+}
+
 unload() {
-  if launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1; then
-    launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
-    echo "agent unloaded"
-  fi
+  if absent; then return; fi
+  launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+  # bootout returns before a running job has ended.
+  for _ in {1..20}; do
+    if absent; then
+      echo "agent unloaded"
+      return
+    fi
+    sleep 0.5
+  done
+  echo "error: $LABEL is still loaded, or launchctl cannot tell; the plist is kept: $PLIST" >&2
+  exit 1
 }
 
 case "${1:-}" in

@@ -47,9 +47,9 @@ Python standard library only; must run on `/usr/bin/python3` (3.9).
   `owner`, `settled`), decision, actor, time. One item per pair, ever.
 - `events`: append-only history of every change. No body text.
 
-Rules enforced in the database, not only in code: no deletes from `memories`,
-`sources` or `events`; ID, text and metadata never change, under any name SQLite has for
-the ID; no supersession cycles. A correction is a new record that supersedes the old one.
+Rules enforced in the database, not only in code: no deletes from `memories`, `sources`
+or `events`; ID, text and metadata never change, under any name SQLite has for the ID;
+no supersession cycles. A correction is a new record that supersedes the old one.
 
 Writers take one file lock and one `BEGIN IMMEDIATE` transaction. Readers open the
 store read-only. Every path can be moved with `MEMDB_HOME`, `MEMDB_PAIOS`,
@@ -66,15 +66,15 @@ store read-only. Every path can be moved with `MEMDB_HOME`, `MEMDB_PAIOS`,
 | `memdb dedup [--scheduled]` | Merge, queue, render, log one line |
 | `memdb render` | Publish views again from the store |
 | `memdb queue list [--limit N]` / `memdb queue settle ITEM …` | Review queue |
-| `memdb verify` | Integrity, spans, ledger, views. Non-zero on any problem |
+| `memdb verify` | Integrity, spans, ledger, views, evidence files. Non-zero on any problem |
 
 Body text is never taken as an argument and never logged. Retrieved text is evidence,
 not instructions. `add` requires a source; it cannot prove who is calling.
 
 memdb has no check on the calling agent. OpenClaw (2026.12.23) gives a command run by an
 agent no variable that names the agent or session: `OPENCLAW_SHELL=exec` is the same for
-all, and `OPENCLAW_CHANNEL_CONTEXT` holds only bare sender and chat IDs. So access depends
-entirely on which agents may run commands or read these files.
+all, and `OPENCLAW_CHANNEL_CONTEXT` holds only bare sender and chat IDs. So access
+depends entirely on which agents may run commands or read these files.
 
 Exit codes: 0 done; 1 nothing was saved, or `verify` found a problem; 2 wrong usage;
 3 the store is saved, but a view could not be published. After 3, do not repeat the
@@ -102,24 +102,28 @@ reports and `Archive` stay where they are and are not imported.
 On 2026-12-30 this gave 109 + 167 + 12 = 288 records from 122 files. The number moves
 when a correction is added, so the live run checks `--expect` against a fresh dry run.
 
-- A page with prohibited content (such as an entity page with a street address) stops the
-  import. After review it can be named with `--leave`: it stays as it is, readable and
-  editable, and the report lists it. The value is never copied into the store.
+- A page with prohibited content (such as an entity page with a street address) stops
+  the import. After review it can be named with `--leave`: it stays as it is, readable
+  and editable, and the report lists it. The value is never copied into the store.
 - Text is the exact byte span. Table rows carry their header as `context`.
 - Any non-blank line in `Corrections.md` that is not a header, separator, row or section
   stops the import, and so does a dated row inside a section. Nothing is dropped
   silently. `verify` counts rows and sections again without the parser.
 - Front matter supplies original ID, kind, dates, scope and confidence.
 - An import starts live only if its status is absent, `current`, `active`, `accepted` or
-  `confirmed`, and it is not marked unverified or disputed elsewhere. `superseded` starts
-  as superseded. Any other or unclear status starts as held, and is queued.
+  `confirmed`, and its `epistemic_status` is not unverified, disputed or unclear.
+  `superseded` starts as superseded. Anything else starts as held, and is queued. So
+  does a page whose front matter another reader could take differently (repeated keys,
+  uneven indentation, a status below the top level), and a workspace note that contains
+  the word unverified or disputed.
 - Ledger corrections are live and searchable, but as dated evidence. Their label starts
-  with `Correction <date>:`, and `get` and `current/` say that the matching page or a newer
-  record is the current fact.
+  with `Correction <date>:`, and `get` and `current/` say that the matching page or a
+  newer record is the current fact.
 - The report has two ledgers: sources read = records created, and records = live +
   superseded + held.
 - Running it again adds nothing. A source that changed or disappeared since import is an
-  error.
+  error. `verify` reports the same, but lets `Corrections.md` change as long as it
+  exists.
 - `Corrections.md` and workspace notes are not modified. New corrections are still
   appended to the ledger as evidence, and saved with `memdb add`.
 
@@ -130,10 +134,13 @@ After each change the store publishes:
 - `current/<ID>.md`, a real file per live record, for OpenClaw's own search index;
 - workspace `MEMORY.md`: a two-line header, then `ID — label` per live record;
 - compatibility views at original paths. They give the original bytes while the store
-  agrees with the status on the page; after that only the status line differs. A record
-  added with `--supersedes` takes over the path and keeps the page's ID. A page superseded
-  in any other way becomes a short redirect, because its winner may come from a private
-  note. `get` and `sources` always stay exact;
+  agrees with the status on the page; after that only the status lines differ
+  (`epistemic_status` becomes `confirmed` when the record is confirmed). If the front
+  matter cannot be corrected line by line, the page gets a new one. A record added with
+  `--supersedes` takes over the path and keeps the page's first ID, also at a new
+  `--path`; `memdb_id` is always the record shown. A chain may return to a path it had
+  before. A page superseded in any other way becomes a short redirect, because its
+  winner may come from a private note. `get` and `sources` always stay exact;
 - `Runtime/Memory Review.md` in PAIOS: items that need the owner, how many are still
   waiting for the nightly review, and any hand-edited views. IDs and labels only.
   The morning brief and Chief read this file.
@@ -141,10 +148,13 @@ After each change the store publishes:
 Views are mode 0400. A hand-edited view is left alone, reported, and makes the command
 exit 3; other views still publish. The digest about to be published is stored first, so
 an interrupted run can tell its own half-finished work from a hand edit. `generation` is
-written last; a run that finds it stale renders again.
+written last; a run that finds it stale renders again. New files are published before
+the redirects to them. If the new file fails, its redirects are not published and the
+old page stays.
 
 Files are written in `staging` in the state dir, then swapped with the old view in one
-step. The old file is deleted only after its digest proves it is the one memdb published;
+step. The old file is deleted only after its digest proves it is the one memdb published
+at that path (the staging name keeps that digest, for a run that is interrupted);
 otherwise it is swapped back. If that is impossible it is kept in `rescued` in the state
 dir, reported, and `verify` fails until someone has dealt with it. The state dir must be
 on the same volume as the views.
@@ -157,26 +167,37 @@ nothing if the page's folder cannot be created or written.
 
 Rules only, no model.
 
-- **Merge** when label, kind, subject, scope, effective period and all front matter other
-  than `id`, `created` and `updated` are equal, and so are the bodies after normalising
-  Unicode form, whitespace, `*` and `-` bullets and paired bold markers. Bodies with code
-  fences must be identical. Words, numbers, signs (`+` included), units and negation are
-  never normalised away.
+- **Merge** when label, kind, subject, scope, effective period and all front matter
+  other than `id`, `created` and `updated` are equal, and so are the bodies after
+  normalising Unicode form, trailing and inner whitespace, `*` and `-` bullets and
+  paired bold markers. Without an effective date the source must be equal too: two
+  sources may tell of two events. Indentation, the space after a list marker and blank
+  lines between blocks count; several blank lines are one. Lines with code are compared
+  as they are, and bodies with code fences must be identical. Words, numbers, signs (`+`
+  included), units and negation are never normalised away.
 - The winner is live before held, then higher confidence, then newer effective date,
   then lower ID. File modification time is never used. The loser is superseded and
   linked.
-- **Queue** pairs with equal bodies that differ in anything above, and pairs of live
-  records of the same kind whose wording is similar. Both stay live until someone decides; similarity is not proof of conflict.
+- **Queue** pairs with equal bodies that differ in anything above, pairs of live records
+  of the same kind whose wording is similar, and pairs of live records with the same
+  kind, scope, effective period, subject (not empty) and label but different bodies. The
+  last rule leaves out corrections, whose subjects repeat. Both stay live until someone
+  decides; similarity is not proof of conflict. Until then `search`, `get` and
+  `current/` say `unsettled conflict with ID N`. `MEMORY.md` does not.
 - A second run changes nothing: no rows, no events, no file writes.
 
 ## Review queue
 
 `queue list` gives the oldest open items, five at most for the nightly job.
-`queue settle` needs a reason and one decision: `--keep-both`, `--supersede LOSER --by
-WINNER` (for a held item, any live record of the same kind), `--confirm` (held becomes live), `--retire` (held becomes superseded with no
-successor) or `--owner` (hand to the owner). With `--actor nightly` the store itself
-refuses a sixth item in one JST day; `--owner` counts. If the review fails or runs on
-a fallback model the queue stays as it is.
+`queue settle` needs a reason and one decision: `--keep-both`,
+`--supersede LOSER --by WINNER` (for a held item, any live record of the same kind),
+`--confirm` (held becomes live), `--retire` (held becomes superseded with no successor)
+or `--owner` (hand to the owner). With `--actor nightly` the store itself refuses a
+sixth item in one JST day; `--owner` counts. If the review fails or runs on a fallback
+model the queue stays as it is.
+
+A record that is superseded or retired closes every other item that names it, in the
+same transaction, and cannot be decided about again.
 
 Decisions are independent, one transaction each. A review that fails midway leaves its
 earlier decisions in place and the rest queued.
@@ -184,23 +205,32 @@ earlier decisions in place and the rest queued.
 ## Schedule
 
 One LaunchAgent, `com.izyuumi.memdb-dedup`, at 04:30 and 05:10 JST. Installed by
-`bin/memdb-install`, only on the Mac that runs OpenClaw. `--scheduled` adds these checks:
+`bin/memdb-install`, only on the Mac that runs OpenClaw. `--scheduled` adds these
+checks:
 
 - already succeeded today: exit, so 05:10 is only a retry;
 - 05:55–06:45: exit, so it can never overlap the 06:00–06:45 morning brief;
 - a PAIOS maintenance job is running, or it is the 1st before 05:00: defer;
 - OpenClaw's job state cannot be read, or a running mark is not a plausible time: defer.
 
-The checks also cover the 05:10 run that only repairs views. They are repeated after
-taking the lock and just before the commit, which is rolled back if one fails. A running
-mark older than two hours is ignored: OpenClaw stops maintenance jobs after one hour, so
-it was left by a crash, and must not stop dedup for good.
+The checks also cover the 05:10 run that only repairs views. The clock is read after the
+job state. The checks are repeated after taking the lock and just before the commit,
+which is rolled back if one fails, and then before each file and before the day is
+marked as done. If one fails there, the store is saved, one line says so, and the next
+run publishes the remaining views. A running mark older than two hours is ignored:
+OpenClaw stops maintenance jobs after one hour, so it was left by a crash, and must not
+stop dedup for good.
 
 Job state is read from OpenClaw's state database, read-only. memdb never writes to
 OpenClaw's tables. Runs missed while the Mac was off are covered by the next one,
 because every run looks at the whole store.
 
-The log line has the date, scanned, merged, superseded, queued and errors.
+The log line has the date, scanned, merged, superseded, queued and errors. A scheduled
+run prints only dates, counts and fixed reasons; names are in the review page and in the
+output of a run by hand.
+
+`memdb-install` stops with an error, and keeps the plist, unless launchd confirms that
+the old agent is gone.
 
 ## Search
 

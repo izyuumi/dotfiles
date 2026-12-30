@@ -124,6 +124,8 @@ COMMIT;
 
 # Set by the first commit. From then on a failure is exit 3, not 1.
 saved = False
+# Set by a scheduled run, whose output goes to a log: no names, paths or labels there.
+quiet = False
 
 
 class Fail(Exception):
@@ -214,13 +216,28 @@ def record(db, ident):
     return row
 
 
+def close_items(db, ident):
+    """Nothing is left to decide about a record that is neither live nor held."""
+    db.execute("UPDATE queue SET state = 'settled', decision = 'obsolete', actor = 'memdb', decided = ?"
+               " WHERE state != 'settled' AND ? IN (a, b)", (stamp(), ident))
+
+
 def supersede(db, loser, winner, reason, actor="memdb"):
+    if record(db, loser)["status"] == "superseded":
+        raise Fail("record %d is already superseded" % loser)
     db.execute("UPDATE memories SET status = 'superseded', superseded_by = ?, reason = ?, updated = ? WHERE id = ?",
                (winner, reason, stamp(), loser))
     event(db, "supersede", loser, winner, actor)
-    # Nothing is left to decide about a superseded record.
-    db.execute("UPDATE queue SET state = 'settled', decision = 'obsolete', actor = 'memdb', decided = ?"
-               " WHERE state != 'settled' AND ? IN (a, b)", (stamp(), loser))
+    close_items(db, loser)
+
+
+def unsettled(db):
+    """{record: note} for every record in a conflict that nobody has decided yet."""
+    found = {}
+    for a, b in db.execute("SELECT a, b FROM queue WHERE kind = 'conflict' AND state != 'settled' ORDER BY id"):
+        found.setdefault(a, []).append("ID %d" % b)
+        found.setdefault(b, []).append("ID %d" % a)
+    return {ident: "unsettled conflict with " + ", ".join(others) for ident, others in found.items()}
 
 
 # ---------------------------------------------------------------- text
@@ -234,49 +251,79 @@ def scalar(value):
     return "" if value in (">", "|", ">-", "|-", "null", "~") else value
 
 
+KEY = re.compile(r"""(["']?)(\w[\w .-]*?)\1[ \t]*:(?=\s)""")
+# A status somewhere below the top level: whose status it is cannot be told.
+DEEPER = re.compile(r"""(?im)(?:^[ \t]+(?:- +)?|[{,][ \t]*)["']?(?:epistemic[ _-])?status["']?[ \t]*:""")
+DOUBT = re.compile(r"(?i)(?<![a-z])(?:unverified|disputed)(?![a-z])")
+LIVE = ("", "current", "active", "accepted", "confirmed")
+
+
+def read_front(text):
+    """(entries, indentation, clear): the one reader of front matter, for classification and rendering alike.
+
+    Entries are [[key, raw lines]]: every top-level key with the lines that continue it. The whole block may be
+    indented. `clear` is False if any of it could mean something else to another reader.
+    """
+    match, found, keys = FRONT.match(text), [], []
+    if not match:
+        return found, "", not re.match(r"[\ufeff\s]*---(?!-)", text)
+    block = match.group(1)
+    lines = re.findall(r"[^\n]*\n", block)
+    indent = next((re.match(r"[ \t]*", line).group() for line in lines if line.strip() and line.strip()[0] != "#"), "")
+    clear = not re.search(r"\r(?!\n)|[\x85\u2028\u2029]", block)
+    for line in lines:
+        inner = line[len(indent):] if line.startswith(indent) else line.lstrip(" \t")
+        key = KEY.match(inner)
+        if not line.strip() or inner.startswith("#"):
+            found.append(["", line])
+            continue
+        clear = clear and line.startswith(indent)
+        if key:
+            keys.append(re.sub(r"[ .-]", "_", key.group(2).lower()))
+            found.append([keys[-1], line])
+        elif found and re.match(r"[ \t]|-\s", inner):
+            found[-1][1] += line
+        else:
+            clear = False
+            found.append(["", line])
+    inner = re.sub("(?m)^" + indent, "", block)
+    return found, indent, clear and len(set(keys)) == len(keys) and not DEEPER.search(inner)
+
+
 def front_matter(text):
     """Top-level scalar fields. Lists and nested values are left alone; the exact text is kept anyway."""
-    match = FRONT.match(text)
-    return {key: scalar(value) for key, value in
-            (re.findall(r"^([\w-]+):[ \t]*(.*?)[ \t]*\r?$", match.group(1), re.M) if match else ())}
-
-
-def entries(text):
-    """The front matter as [[key, raw lines]]: every top-level key with the lines that continue it."""
-    match, found = FRONT.match(text), []
-    for line in re.findall(r"[^\n]*\n", match.group(1)) if match else ():
-        key = re.match(r"[\"']?([\w-]+)[\"']?[ \t]*:", line)
-        if key or not found or not line.strip() or line.startswith("#"):
-            found.append([key.group(1).lower() if key else "", line])
-        else:
-            found[-1][1] += line
-    return found
+    return {key: scalar(raw.split("\n")[0].split(":", 1)[1].strip()) for key, raw in read_front(text)[0] if key}
 
 
 def patched(text, wanted):
     """`text` with the front matter keys in `wanted` set, and every other byte as it was."""
     match, end = FRONT.match(text), "\r\n" if "\r\n" in FRONT.match(text).group() else "\n"
-    line = lambda key: "%s: %s%s" % (key, wanted[key], end)
-    found = entries(text)
+    found, indent, _ = read_front(text)
+    line = lambda key: "%s%s: %s%s" % (indent, key, wanted[key], end)
     lines = [line(key) if key in wanted else raw for key, raw in found]
     lines += [line(key) for key in wanted if key not in [k for k, _ in found]]
     return text[:match.start(1)] + "".join(lines) + text[match.end(1):]
 
 
+def doubtful(text):
+    """True if the page's epistemic status is unverified or disputed, or is not a plain word."""
+    value = front_matter(text).get("epistemic_status", "")
+    return bool(DOUBT.search(value) or not re.fullmatch(r"[\w -]*", value) or spread(text, "epistemic_status"))
+
+
+def spread(text, name):
+    """True if the value of a key takes more than its own line."""
+    return any(key == name and "\n" in raw.strip() for key, raw in read_front(text)[0])
+
+
 def stated(text):
     """The record state a page's own front matter asks for. Anything not understood is held."""
-    if re.match(r"\ufeff?---[ \t]*\r?\n", text) and not FRONT.match(text):
-        return "held"
-    found = [raw.strip() for key, raw in entries(text) if key == "status"]
-    status = scalar(found[0].split(":", 1)[1].strip()).lower() if found else ""
-    if len(found) > 1 or found and "\n" in found[0]:
+    status = front_matter(text).get("status", "").lower()
+    if not read_front(text)[2] or spread(text, "status"):
         return "held"
     if status == "superseded":
         return status
-    if status not in ("", "current", "active", "accepted", "confirmed") \
-            or front_matter(text).get("epistemic_status", "").lower() in ("unverified", "disputed"):
-        return "held"
-    return "live"
+    return "held" if status not in LIVE or doubtful(text) else "live"
 
 
 def body_of(text):
@@ -284,20 +331,27 @@ def body_of(text):
 
 
 def normalise(body):
-    """Equal results mean the same statement. NFC, not NFKC, which would turn m² into m2."""
+    """Equal results mean the same statement. NFC, not NFKC, which would turn m² into m2.
+
+    Indentation, the space after a list marker and blank lines decide what a line belongs to, so they stay.
+    """
     if "```" in body or "~~~" in body:
         return body
     lines = []
     for line in unicodedata.normalize("NFC", body).split("\n"):
-        line = " ".join(line.split())
-        # Not next to ASCII words or slashes: 2**3**4 and a/**/b are not bold.
-        line = re.sub(r"(?<![0-9A-Za-z_)*/])\*\*(?=[^\s*])([^*]*[^\s*])\*\*(?![0-9A-Za-z_(*/])", r"\1", line)
+        line = line.rstrip()
+        head, rest = re.match(r"(\s*(?:(?:[-*+]|\d+[.)])\s+)?)(.*)", line, re.S).groups()
+        # Code, inline or indented, is compared as it is.
+        if "`" not in line and not re.fullmatch(r"(?: {4}|\t)\s*", head):
+            rest = " ".join(rest.split())
+            # Not next to ASCII words or slashes: 2**3**4 and a/**/b are not bold.
+            rest = re.sub(r"(?<![0-9A-Za-z_)*/])\*\*(?=[^\s*])([^*]*[^\s*])\*\*(?![0-9A-Za-z_(*/])", r"\1", rest)
         # "- 5" may be a negative number, so a marker counts as a bullet only before a letter. "+" may mean plus.
-        if re.match(r"[-*] \w", line) and line[2].isalpha() and not line[2].isnumeric():
-            line = "-" + line[1:]
-        if line:
-            lines.append(line)
-    return "\n".join(lines)
+        if rest[:1].isalpha() and not rest[0].isnumeric():
+            head = head.replace("*", "-")
+        if line or lines and lines[-1]:
+            lines.append(head + rest)
+    return "\n".join(lines).rstrip("\n")
 
 
 def trigrams(text):
@@ -322,7 +376,8 @@ RULES = [
 ]
 RULES = [(name, re.compile(pattern)) for name, pattern in RULES]
 # Only the groupings and prefixes that issuers use, so timestamps, IDs and floats are not candidates.
-CARD = re.compile(r"(?<![0-9A-Za-z_.-])(?:(?:4\d{3}|5[1-5]\d\d|2[2-7]\d\d|35\d\d|6011|6[245]\d\d)([ -]?)\d{4}\1\d{4}\1\d{4}"
+CARD = re.compile(r"(?<![0-9A-Za-z_.-])(?:"
+                  r"(?:4\d{3}|5[1-5]\d\d|2[2-7]\d\d|35\d\d|6011|6[245]\d\d)([ -]?)\d{4}\1\d{4}\1\d{4}"
                   r"|3[4-9]\d\d([ -]?)\d{6}\2\d{4,5}|30[0-5]\d([ -]?)\d{6}\3\d{4})(?![0-9A-Za-z_-]|\.\d)")
 POSTCODE = re.compile(r"(?<![0-9A-Za-z_-])\d{3}-\d{4}(?![0-9A-Za-z_-])")
 STREET = re.compile(r"\d+ ?丁目|\d+ ?番地|\d+ ?番 ?\d+|[町村字] ?\d+"
@@ -403,7 +458,7 @@ def open_at(folder, name, flags):
 
 @contextlib.contextmanager
 def folder_of(key, create=False):
-    """(descriptor, file name): the folder of a view, opened step by step so that no symlink below the root is followed."""
+    """(descriptor, file name): the folder of a view, opened step by step so that no symlink is followed."""
     root, rel = key.split(":", 1)
     *folders, name = rel.split("/")
     if create:
@@ -473,7 +528,7 @@ def write_mark(name, data):
 
 def rescue(staged, name):
     """Keep a displaced file that cannot go back to its place."""
-    with folder_of("state:rescued/" + name[5:], create=True) as (folder, kept):
+    with folder_of("state:rescued/" + name.split("-")[-1], create=True) as (folder, kept):
         move(staged, name, folder, kept, RENAME_EXCL)
     return "rescued/%s in the state dir" % kept
 
@@ -481,8 +536,9 @@ def rescue(staged, name):
 def exchange(staged, key, data, expected):
     """Publish `data` at `key`, or remove the file if None. What that displaces is deleted only if it is `expected`."""
     with folder_of(key, create=data is not None) as (folder, name):
-        # A "swap-" file may be somebody's edit, so an interrupted run leaves it for tidy() to check.
-        mine = "swap-" + secrets.token_hex(8)
+        # A "swap-" file may be somebody's edit, so an interrupted run leaves it for tidy() to check. Its name says
+        # which two files it can be if it is not: the one published here before, or the new one.
+        mine = "swap-%s-%s-%s" % (expected, None if data is None else sha(data), secrets.token_hex(8))
         if data is None:
             move(folder, name, staged, mine, RENAME_EXCL)
         else:
@@ -510,15 +566,15 @@ def exchange(staged, key, data, expected):
         raise Fail("edited while publishing; the edit was left in place")
 
 
-def tidy(db, staged):
+def tidy(staged):
     """Clear what an interrupted run left in staging, keeping anything memdb did not publish itself."""
-    ours = {digest for row in db.execute("SELECT published, pending FROM views") for digest in row}
     problems = []
     for name in sorted(os.listdir(staged)):
-        if name.startswith("part-") or name.startswith("swap-") and displaced(staged, name) in ours:
+        if name.startswith("part-") or name.startswith("swap-") and displaced(staged, name) in name.split("-")[1:3]:
             os.unlink(name, dir_fd=staged)
         elif name.startswith("swap-"):
-            problems.append(("state:staging", "an interrupted run displaced an edit; it is kept as " + rescue(staged, name)))
+            kept = rescue(staged, name)
+            problems.append(("state:staging", "an interrupted run displaced an edit; it is kept as " + kept))
     return problems
 
 
@@ -557,7 +613,7 @@ def page_unit(key, data):
     folder, name = key.split(":", 1)[1].rsplit("/", 1)
     status = stated(text)
     # Imported notes say so in prose; pages say so in their front matter.
-    if status == "live" and note and re.search(r"\bunverified\b", text, re.I):
+    if status == "live" and note and DOUBT.search(text):
         status = "held"
     try:
         confidence = float(fields["confidence"])
@@ -692,7 +748,8 @@ def cmd_migrate(args):
     files = read_sources(stored, args.leave)
     counts = {"pages": 0, "corrections": 0, "notes": 0}
     for key, _, units in files:
-        counts["corrections" if key == CORRECTIONS else "notes" if key.startswith("workspace:") else "pages"] += len(units)
+        group = "corrections" if key == CORRECTIONS else "notes" if key.startswith("workspace:") else "pages"
+        counts[group] += len(units)
     total = sum(counts.values())
     if args.expect is not None and args.expect != total:
         raise Fail("nothing imported: expected %d records, found %d" % (args.expect, total))
@@ -725,7 +782,8 @@ def cmd_migrate(args):
 
 def titled(row):
     """`ID — label`. A correction is dated evidence, so its label says so everywhere."""
-    dated = "Correction%s: " % (" " + row["effective"][:10] if row["effective"] else "") if row["kind"] == "correction" else ""
+    dated = "Correction%s: " % (" " + row["effective"][:10] if row["effective"] else "")
+    dated = dated if row["kind"] == "correction" else ""
     return "%d — %s%s" % (row["id"], dated, safe(row["label"]))
 
 
@@ -759,26 +817,39 @@ def page_text(owner, row):
         return with_front(owner, row, "superseded",
                           "Retired without a successor. The old text is in `memdb get %d`.\n" % row["id"])
     if FRONT.match(text):
+        fields = front_matter(text)
         wanted = {} if agrees else {"status": SHOWN[row["status"]]}
-        if not own and front_matter(text).get("id") != page_id(owner):
+        if not agrees and doubtful(text):
+            wanted["epistemic_status"] = "confirmed"
+        if fields.get("id") != page_id(owner) and (not own or owner["origin_id"]):
             wanted["id"] = plain(page_id(owner))
-        return patched(text, wanted) if wanted else text
+        if fields.get("memdb_id", str(row["id"])) != str(row["id"]):
+            wanted["memdb_id"] = row["id"]
+        shown = patched(text, wanted) if wanted else text
+        if agrees or stated(shown) == row["status"]:
+            return shown
+        text = body_of(text).lstrip("\r\n")  # its front matter cannot be corrected line by line; `get` still has it
     return text if own and row["source_id"] and agrees else with_front(owner, row, SHOWN[row["status"]], text)
 
 
-def current_text(row):
+def current_text(row, conflict=None):
     facts = ["%s: %s" % (name, row[name]) for name in ("kind", "scope", "effective", "confidence") if row[name]]
-    return "# %s\n\nmemdb ID %d (`memdb get %d`). %s\n\n%s%s%s" % (
+    return "# %s\n\nmemdb ID %d (`memdb get %d`). %s\n\n%s%s%s%s" % (
         titled(row).split(" — ", 1)[1], row["id"], row["id"], "; ".join(facts),
+        "Note: %s.\n\n" % conflict if conflict else "",
         evidence(row) + "\n\n" if evidence(row) else "",
         row["context"] + "\n" if row["context"] else "", body_of(row["text"]).lstrip())
 
 
 def targets(db):
-    """{view name: (record, bytes)} of everything the store wants published, except the review page."""
+    """{view name: (record, bytes)} of everything the store wants published, except the review page.
+
+    A redirect has a third element: the view it points at, which must be published first.
+    """
     rows = {r["id"]: r for r in db.execute("SELECT * FROM memories ORDER BY id")}
     live = [r for r in rows.values() if r["status"] == "live"]
-    wanted = {"state:current/%d.md" % r["id"]: (r["id"], current_text(r)) for r in live}
+    conflicts = unsettled(db)
+    wanted = {"state:current/%d.md" % r["id"]: (r["id"], current_text(r, conflicts.get(r["id"]))) for r in live}
     wanted[INDEX] = (None, "".join(line + "\n" for line in [
         "# Memory index: %d live records, rendered by memdb. Do not edit." % len(live),
         "Look up with `memdb search WORDS`, read in full with `memdb get ID`, save with `memdb add`.",
@@ -802,13 +873,12 @@ def targets(db):
             last = rows[last["superseded_by"]]
         home = homes.get(last["id"], (0, 0, None))[2]
         if home == path:
-            text = page_text(owner, row)
+            wanted[path] = (ident, page_text(owner, row))
         else:
-            text = with_front(owner, owner, "superseded", "Superseded by %s.\n" % (
+            wanted[path] = (ident, with_front(owner, owner, "superseded", "Superseded by %s.\n" % (
                 "[[%s]] (memdb ID %d)" % (home.split(":", 1)[1][:-3], last["id"]) if home else
-                "memdb ID %d (`memdb get %d`)" % (last["id"], last["id"])))
-        wanted[path] = (ident, text)
-    wanted = {path: (ident, text.encode()) for path, (ident, text) in wanted.items()}
+                "memdb ID %d (`memdb get %d`)" % (last["id"], last["id"]))), home)
+    wanted = {path: (ident, text.encode(), *home) for path, (ident, text, *home) in wanted.items()}
     for path, in db.execute("SELECT path FROM views WHERE path LIKE 'state:current/%'"):
         wanted.setdefault(path, (None, None))
     return wanted
@@ -827,13 +897,17 @@ def review_page(db, problems):
         *(["- %s: %s" % (safe(path.split(":", 1)[1]), why) for path, why in problems] or ["None."]), ""]).encode()
 
 
-def publish(db, wanted):
-    """Bring files in line with `wanted`. Returns [(view, problem)]; a hand-edited file is never lost."""
+def publish(db, wanted, check=lambda: None):
+    """Bring files in line with `wanted`. Returns [(view, problem)]; a hand-edited file is never lost.
+
+    `check` runs before each file write and may raise to stop there. The next run completes the rest.
+    """
+    check()
     with folder_of("state:staging/x", create=True) as (staged, _):
-        problems = tidy(db, staged)
+        problems = tidy(staged)
         known = {r["path"]: (r["published"], r["pending"]) for r in db.execute("SELECT * FROM views")}
         changes, settled, gone = [], [], []
-        for key, (ident, data) in wanted.items():
+        for key, (ident, data, *_) in wanted.items():
             published, pending = known.get(key, (None, None))
             try:
                 disk, mode = look(key)
@@ -841,14 +915,15 @@ def publish(db, wanted):
                     published = pending  # an interrupted run got as far as writing this file
                 target = None if data is None else sha(data)
                 if disk not in (None, published, target):
-                    problems.append((key, "hand-edited; save the change with memdb add, delete the file, run memdb render"
-                                     if published else "a file memdb did not write is in the way"))
+                    problems.append((key, "hand-edited; save the change with memdb add, delete the file, run"
+                                     " memdb render" if published else "a file memdb did not write is in the way"))
                 elif disk != target:
                     changes.append((key, ident, published, target, data, disk))
                 elif data is None:
                     gone.append((key,))
                 else:
                     if mode != 0o400:
+                        check()
                         with folder_of(key) as (folder, name):
                             os.chmod(name, 0o400, dir_fd=folder, follow_symlinks=False)
                     if known.get(key) != (target, None):
@@ -858,11 +933,16 @@ def publish(db, wanted):
         if changes or settled:
             with transaction(db):
                 # What is about to be published is stored first; see the promotion above.
-                db.executemany("INSERT INTO views (path, record, published, pending) VALUES (?, ?, ?, ?) ON CONFLICT (path)"
-                               " DO UPDATE SET published = excluded.published, pending = excluded.pending",
+                db.executemany("INSERT INTO views (path, record, published, pending) VALUES (?, ?, ?, ?)"
+                               " ON CONFLICT (path) DO UPDATE SET published = excluded.published,"
+                               " pending = excluded.pending",
                                settled + [c[:4] for c in changes])
         done = []
-        for key, _, _, target, data, disk in changes:
+        # New files first, then redirects to them, then removals, so that nothing points at or waits for a missing file.
+        for key, _, _, target, data, disk in sorted(changes, key=lambda c: (c[4] is None, len(wanted[c[0]]))):
+            if any(home in dict(problems) for home in wanted[key][2:]):
+                continue  # the page it would point at is not there; the old page stays
+            check()
             try:
                 exchange(staged, key, data, disk)
                 (gone if data is None else done).append((key,) if data is None else (target, key))
@@ -883,12 +963,12 @@ def is_stale(db):
     return look("state:generation")[0] != sha(generation(db))
 
 
-def publish_all(db):
-    problems = publish(db, targets(db))
-    problems += publish(db, {REVIEW: (None, review_page(db, problems))})
+def publish_all(db, check=lambda: None):
+    problems = publish(db, targets(db), check)
+    problems += publish(db, {REVIEW: (None, review_page(db, problems))}, check)
     if not problems and is_stale(db):
         write_mark("generation", generation(db))
-    for path, why in problems:
+    for path, why in () if quiet else problems:
         print("memdb: not published: %s: %s" % (safe(path.split(":", 1)[1]), why), file=sys.stderr)
     if problems:
         print("memdb: the store is saved, but %d view(s) could not be published; fix that, then run memdb render"
@@ -910,8 +990,8 @@ def cmd_render(args):
 def cmd_get(args):
     db = connect()
     row = record(db, args.id)
-    for name in ("id", "status", "superseded_by", "revises", "label", "kind", "subject", "scope", "effective", "confidence",
-                 "created", "updated", "source", "origin_id", "context", "reason"):
+    for name in ("id", "status", "superseded_by", "revises", "label", "kind", "subject", "scope", "effective",
+                 "confidence", "created", "updated", "source", "origin_id", "context", "reason"):
         value = row[name]
         if name == "superseded_by" and value:
             end = value
@@ -922,8 +1002,9 @@ def cmd_get(args):
             value = json.dumps(value, ensure_ascii=False)
         if value not in (None, ""):
             print("%s: %s" % (name, value))
-    if evidence(row):
-        print("note: " + evidence(row))
+    for note in (evidence(row), unsettled(db).get(row["id"])):
+        if note:
+            print("note: " + note)
     print(flush=True)
     sys.stdout.buffer.write(row["text"].encode())
     return 0
@@ -933,12 +1014,15 @@ def cmd_search(args):
     fold = lambda text: unicodedata.normalize("NFKC", text).casefold()
     words = [fold(word) for word in args.words]
     # shortcut: reads every row, move to FTS5 trigrams if the store reaches tens of thousands of records
-    rows = connect().execute("SELECT * FROM memories WHERE ? OR status = 'live' ORDER BY id", (args.all,))
+    db = connect()
+    rows = db.execute("SELECT * FROM memories WHERE ? OR status = 'live' ORDER BY id", (args.all,))
     found = [r for r in rows if all(
         word in fold("\n".join((r["label"], r["subject"], r["scope"], r["text"]))) for word in words)]
+    conflicts = unsettled(db)
     for row in found[:args.limit]:
         state = "" if row["status"] == "live" else " [%s%s]" % (
             row["status"], " by %d" % row["superseded_by"] if row["superseded_by"] else "")
+        state += " [%s]" % conflicts[row["id"]] if row["id"] in conflicts else ""
         print("%s (%s)%s" % (titled(row), row["kind"], state))
     if len(found) > args.limit:
         print("%d more; use --limit" % (len(found) - args.limit), file=sys.stderr)
@@ -954,27 +1038,27 @@ def check_page_path(path):
 
 
 def claim_page(db, key, old):
-    """True if `key` is free. False if the new record inherits it from `old`. Otherwise refuse."""
-    row = db.execute("SELECT record FROM views WHERE path = ?", (key,)).fetchone()
-    if row:
-        end = row["record"]
-        while end and end != old:
-            heir = record(db, end)["superseded_by"]
-            end = heir if heir and record(db, heir)["revises"] == end else None
-        if not end:
-            raise Fail("--path belongs to another record; supersede that record instead")
-        return False
+    """Refuse a path that is taken, unless `old` or a record it revises had it, or that cannot be written."""
+    view = db.execute("SELECT * FROM views WHERE path = ?", (key,)).fetchone()
+    end = view and view["record"]
+    while end and end != old:
+        heir = record(db, end)["superseded_by"]
+        end = heir if heir and record(db, heir)["revises"] == end else None
+    if view and not end:
+        raise Fail("--path belongs to another record; supersede that record instead")
     try:
         # Making the folders now, before anything is saved, is the one check that covers every reason it could fail.
         with folder_of(key, create=True) as (folder, name):
             if not os.access(".", os.W_OK | os.X_OK, dir_fd=folder):
                 raise Fail("--path is in a folder that cannot be written")
             os.stat(name, dir_fd=folder, follow_symlinks=False)
+            if view and sha(read_at(folder, name)[0]) in (view["published"], view["pending"]):
+                return
     except FileNotFoundError:
-        return True
+        return
     except OSError as error:
         raise Fail("--path cannot be created: " + reason(error))
-    raise Fail("--path already exists and was not published by memdb")
+    raise Fail("--path already exists and was not published by memdb, or was edited since")
 
 
 def cmd_add(args):
@@ -986,7 +1070,8 @@ def cmd_add(args):
         raise Fail("no text on stdin")
     given = {name: getattr(args, name) or "" for name in ("kind", "label", "source", "subject", "scope", "effective")}
     for name, value in given.items():
-        if re.search(r"[\x00-\x1f\x7f\u2028\u2029]", value) or (name in ("kind", "label", "source") and not value.strip()):
+        if re.search(r"[\x00-\x1f\x7f\u2028\u2029]", value) \
+                or (name in ("kind", "label", "source") and not value.strip()):
             raise Fail("--%s must be one non-empty line" % name)
     if not re.fullmatch(r"[\w-]+", args.kind):
         raise Fail("--kind must be a single word")
@@ -996,8 +1081,10 @@ def cmd_add(args):
         raise Fail("--confidence must be between 0 and 1")
     key = check_page_path(args.path) if args.path else None
     hits = ["line %d: %s" % hit for hit in prohibited(text)]
+    origin = front_matter(text).get("id") or None
     hits += ["--%s: %s" % (name, rule) for name, value in {**given, "path": args.path or ""}.items()
              for _, rule in prohibited(value)]
+    hits += ["front matter id: " + rule for _, rule in prohibited(origin or "")]
     if hits:
         raise Fail("refused, prohibited content:\n  " + "\n  ".join(hits))
 
@@ -1017,15 +1104,20 @@ def cmd_add(args):
                     # Dedup compares these, so a correction stays about the same thing unless told otherwise.
                     given["subject"] = given["subject"] or old["subject"]
                     given["scope"] = given["scope"] or old["scope"]
-                own_page = key and claim_page(db, key, args.supersedes)
+                    # The page keeps the ID it has shown since the start.
+                    page = db.execute("SELECT 1 FROM views WHERE record = ? AND path LIKE 'paios:%'", (old["id"],))
+                    origin = old["origin_id"] or (page_id(old) if page.fetchone() else origin)
+                if key:
+                    claim_page(db, key, args.supersedes)
                 ident = insert(db, "memories", **given, created=stamp(), updated=stamp(), source_key=source_key,
-                               text=text, context="", confidence=args.confidence, status="live", reason="",
-                               revises=args.supersedes)
+                               text=text, context="", origin_id=origin, confidence=args.confidence,
+                               status="live", reason="", revises=args.supersedes)
                 event(db, "create", ident, detail="live")
                 if args.supersedes is not None:
                     supersede(db, args.supersedes, ident, "corrected")
-                if own_page:
-                    insert(db, "views", path=key, record=ident)
+                if key:
+                    db.execute("INSERT INTO views (path, record) VALUES (?, ?)"
+                               " ON CONFLICT (path) DO UPDATE SET record = excluded.record", (key, ident))
         print(ident, flush=True)
         return render(db)
 
@@ -1036,9 +1128,12 @@ def dedup(db):
     rows = db.execute("SELECT * FROM memories WHERE status != 'superseded' ORDER BY id").fetchall()
     groups = {}
     for row in rows:
-        front = sorted(raw.replace("\r", "") for key, raw in entries(row["text"]) if key not in ("id", "created", "updated"))
+        # Without a date, two sources may be telling of two events.
+        source = "" if re.match(r"\d{4}-\d\d-\d\d", row["effective"]) else row["source"]
+        front = sorted(raw.replace("\r", "") for key, raw in read_front(row["text"])[0]
+                       if key not in ("id", "created", "updated"))
         groups.setdefault((*(row[name] for name in ("label", "kind", "subject", "scope", "effective", "context")),
-                           *front, normalise(body_of(row["text"]))), []).append(row)
+                           source, *front, normalise(body_of(row["text"]))), []).append(row)
     merged = superseded = queued = 0
     left = []
     for group in groups.values():
@@ -1049,13 +1144,17 @@ def dedup(db):
         for loser in rest:
             supersede(db, loser["id"], winner["id"], "same statement")
             superseded += 1
-    bodies, kinds = {}, {}
+    bodies, kinds, questions = {}, {}, {}
     for row in sorted(left, key=lambda r: r["id"]):
         # The same words about something else, or with another qualifier: a person or the nightly review decides.
         bodies.setdefault(normalise(body_of(row["text"])), []).append(row["id"])
         if row["status"] == "live":
             kinds.setdefault(row["kind"], []).append((row["id"], trigrams(row["text"])))
-    pairs = {pair for same in bodies.values() for pair in itertools.combinations(same, 2)}
+            # The same question with another answer, however different the words. Ledger subjects repeat by nature.
+            if row["subject"] and row["kind"] != "correction":
+                questions.setdefault(tuple(row[name] for name in ("kind", "scope", "effective", "subject", "label")),
+                                     []).append(row["id"])
+    pairs = {pair for same in (*bodies.values(), *questions.values()) for pair in itertools.combinations(same, 2)}
     pairs |= {(a, b) for group in kinds.values() for (a, one), (b, two) in itertools.combinations(group, 2)
               if len(one & two) >= SIMILAR * len(one | two)}
     for a, b in sorted(pairs - {tuple(pair) for pair in db.execute("SELECT a, b FROM queue")}):
@@ -1064,7 +1163,7 @@ def dedup(db):
     return "scanned=%d merged=%d superseded=%d queued=%d" % (len(rows), merged, superseded, queued)
 
 
-def maintenance_state(moment):
+def maintenance_state():
     """Why OpenClaw's jobs block a run, or None."""
     try:
         db = sqlite3.connect((OPENCLAW_STATE / "openclaw.sqlite").absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
@@ -1074,7 +1173,7 @@ def maintenance_state(moment):
         # OpenClaw sets queuedAtMs, then runningAtMs, and removes both at the end. It stops these jobs after an hour,
         # so a mark older than two hours was left behind by a crash and must not stop dedup for good.
         marks = [state[key] for state in states for key in ("runningAtMs", "queuedAtMs") if key in state.keys()]
-        clock = moment.timestamp() * 1000
+        clock = now().timestamp() * 1000
         if any(type(mark) not in (int, float) or not 0 < mark <= clock + 60000 for mark in marks):
             return "a mark in the OpenClaw job state is not a plausible time"
         running = any(clock - mark <= 2 * 3600 * 1000 for mark in marks)
@@ -1087,18 +1186,21 @@ def maintenance_state(moment):
 
 def blocked():
     """Why a scheduled run must not touch anything right now, or None."""
-    moment = now()
+    maintenance = maintenance_state()
+    moment = now()  # last, because reading the job state may have taken a while
     if "05:55" <= moment.strftime("%H:%M") <= "06:45":
         return "skipped: morning brief"
-    why = "monthly maintenance window" if moment.day == 1 and moment.hour < 5 else maintenance_state(moment)
+    why = "monthly maintenance window" if moment.day == 1 and moment.hour < 5 else maintenance
     return why and "deferred: " + why
 
 
 class Blocked(Exception):
-    """A scheduled run has to stop. Raised inside the transaction, it also undoes the run."""
+    """A scheduled run has to stop. Raised inside the transaction, it also undoes the run; later, the views wait."""
 
 
 def cmd_dedup(args):
+    global quiet
+    quiet = args.scheduled
     today = now().date().isoformat()
 
     def check():
@@ -1112,21 +1214,23 @@ def cmd_dedup(args):
             check()
             db = connect(write=True)
             finished = args.scheduled and look("state:last-dedup")[0] == sha(today.encode())
-            if finished:
-                print(today, "skipped: already done today")
-                if not is_stale(db):
-                    return 0
-            with transaction(db):
-                counts = None if finished else dedup(db)
-                check()
-            problems = publish_all(db)
-            if not finished:
-                print(today, counts, "errors=%d" % len(problems))
-                if args.scheduled and not problems:
+            result = "skipped: already done today"
+            if not finished or is_stale(db):
+                with transaction(db):
+                    result = result if finished else dedup(db)
+                    check()
+                problems = publish_all(db, check)
+                if args.scheduled and not finished and not problems:
+                    check()
                     write_mark("last-dedup", today.encode())
-            return 3 if problems else 0
+                result += "" if finished else " errors=%d" % len(problems)
+                print(today, result)
+                return 3 if problems else 0
+            print(today, result)
     except Blocked as why:
-        print(today, why)
+        # Once the store is saved, `generation` is stale or the success marker is missing, so the next run renders.
+        print(today, "deferred: %s; the store is saved, the views wait for the next run (%s)" % (
+            str(why).split(": ")[1], result) if saved else why)
     except BlockingIOError:
         print(today, "deferred: another memdb command is running")
     return 0
@@ -1158,6 +1262,8 @@ def cmd_queue_settle(args):
                 raise Fail("no open item %d" % args.item)
             if item["state"] == "owner" and (args.actor == "nightly" or decision == "owner"):
                 raise Fail("item %d is waiting for the owner" % args.item)
+            if any(i and record(db, i)["status"] == "superseded" for i in (item["a"], item["b"])):
+                raise Fail("a record of item %d is already superseded" % args.item)
             if decision in ("confirm", "retire") and item["kind"] != "held":
                 raise Fail("--%s is for held records" % decision)
             if decision == "keep-both" and item["kind"] != "conflict":
@@ -1177,6 +1283,8 @@ def cmd_queue_settle(args):
                 db.execute("UPDATE memories SET status = ?, reason = ?, updated = ? WHERE id = ?",
                            ("live" if decision == "confirm" else "superseded", args.reason, stamp(), item["a"]))
                 event(db, decision, item["a"], actor=args.actor)
+                if decision == "retire":
+                    close_items(db, item["a"])
         return render(db)
 
 
@@ -1196,6 +1304,15 @@ def cmd_verify(args):
             data, rel = source["bytes"], safe(source["path"].split(":", 1)[1])
             if sha(data) != source["sha256"]:
                 problems.append("%s: snapshot does not match its digest" % rel)
+            if not db.execute("SELECT 1 FROM views WHERE path = ?", (source["path"],)).fetchone():  # those come below
+                try:
+                    disk = look(source["path"])[0]
+                    if disk is None:
+                        problems.append("%s: missing since import" % rel)
+                    elif disk != source["sha256"] and source["path"] != CORRECTIONS:  # the ledger grows
+                        problems.append("%s: changed since import" % rel)
+                except (Fail, OSError):
+                    problems.append("%s: cannot be read safely" % rel)
             stored = {r["source_key"]: r for r in
                       db.execute("SELECT * FROM memories WHERE source_id = ?", (source["id"],))}
             for ident, start, length, text in ((r["id"], r["offset"], r["length"], r["text"]) for r in stored.values()):
@@ -1213,7 +1330,7 @@ def cmd_verify(args):
             " NOT IN (SELECT a FROM queue WHERE kind = 'held' AND state != 'settled')")]
 
         views = {r["path"]: (r["published"], r["pending"]) for r in db.execute("SELECT * FROM views")}
-        wanted = {key: None if data is None else sha(data) for key, (_, data) in targets(db).items()}
+        wanted = {key: None if data is None else sha(data) for key, (_, data, *_) in targets(db).items()}
         # The review page also reports problems, so only its published digest is compared.
         wanted[REVIEW] = views.get(REVIEW, (None,))[0]
         for key, target in wanted.items():
@@ -1317,11 +1434,11 @@ def main():
         args = parse(sys.argv[1:])
         return args.run(args)
     except Fail as error:
-        print("memdb: %s" % error, file=sys.stderr)
+        print("memdb: %s" % ("stopped; run memdb dedup by hand to see why" if quiet else error), file=sys.stderr)
         if not saved:
             return error.code
     except (sqlite3.Error, OSError) as error:
-        print("memdb: %s: %s" % (type(error).__name__, reason(error)), file=sys.stderr)
+        print("memdb: " + type(error).__name__ + ("" if quiet else ": " + reason(error)), file=sys.stderr)
     except Exception as error:  # a message could quote the data that caused it
         trace = error.__traceback__
         while trace.tb_next:
