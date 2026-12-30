@@ -595,7 +595,7 @@ class Refusals(Case):
     def test_split_address_between_joined_words(self):
         with self.loaded() as memdb:
             for address in ("123 Sample Street, Exampleton, CA 90000", "123 4-H Road, Exampleton, CA 90000"):
-                for before in ("word", "line2"):
+                for before in ("word", "line2", "caf\u00e92027"):
                     for after in ("word", "2 words"):
                         for cut in range(1, len(address)):
                             text = "fine\n%s|%s|%s|%s" % (before, address[:cut], address[cut:], after)
@@ -1718,6 +1718,8 @@ class Queue(Case):
                                    " Run: memdb queue settle 2 --reason ... --confirm --actor nightly\n")
         self.run_("queue", "settle", 3, "--confirm", "--reason", "r", code=1)
         self.assertTrue(self.err.endswith("--reason ... --confirm\n"), self.err)
+        self.run_("queue", "settle", 3, "--keep-both", "--reason", "r", code=1)
+        self.assertTrue(self.err.endswith("--reason ... DECISION (--keep-both is for conflicts)\n"), self.err)
         self.assertEqual(self.dump(), dump)
         self.run_("queue", "settle", 2, "--owner", "--reason", "r")
         for how in (["--confirm", "--actor", "nightly"], ["--owner"]):
@@ -1749,9 +1751,11 @@ class Queue(Case):
         self.run_("dedup")
         self.assertEqual(self.sql("SELECT id, a, b FROM queue"), [(1, 1, 2), (2, 1, 3), (3, 2, 3)])
         self.run_("queue", "settle", 1, "--keep-both", "--reason", "r")
-        self.run_("queue", "settle", 1, "--supersede", 1, "--by", 3, "--reason", "r", code=1)
-        self.assertIn("Open item for memory 1: item 2. Run: memdb queue settle 2 --reason ... --supersede 1 --by 3\n",
-                      self.err)
+        self.run_("queue", "settle", 1, "--supersede", 1, "--by", 987654, "--reason", "r", code=1)
+        self.assertIn("Open item for memory 1: item 2."
+                      " Run: memdb queue settle 2 --reason ... --supersede LOSER --by WINNER\n", self.err)
+        self.run_("queue", "settle", 1, "--confirm", "--reason", "r", "--actor", "nightly", code=1)
+        self.assertIn("settle 2 --reason ... DECISION --actor nightly (--confirm is for held records)\n", self.err)
         self.sql("UPDATE queue SET state = 'open', decided = '' WHERE id = 1")
         self.sql("UPDATE queue SET id = 9 WHERE id = 1")
         self.run_("queue", "settle", 1, "--keep-both", "--reason", "r", code=1)
