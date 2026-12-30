@@ -583,6 +583,21 @@ class Refusals(Case):
             with self.subTest(value=value):
                 self.add(value)
 
+    def test_hidden_boundaries_keep_context(self):
+        mark = "\u200b"
+        with self.loaded() as memdb:
+            for size in (8, 9, 10):
+                token = "1" * size + ":" + "a" * 35
+                self.assertTrue(memdb.prohibited("x" + mark + token[:4] + mark + token[4:] + mark + "x"))
+            self.assertIn((2, "token"), memdb.prohibited("note\nx" + mark + "pass" + mark + "word:\n" + "ab12" * 3))
+            self.assertTrue(memdb.prohibited("1丁目 x" + mark + "100-" + mark + "0000" + mark + "x"))
+
+    def test_non_ascii_joiners_are_fast(self):
+        with self.loaded() as memdb:
+            start = time.process_time()
+            self.assertFalse(memdb.prohibited("می\u200cروم " * 4000))
+            self.assertLess(time.process_time() - start, 0.5)
+
     def test_format_boundaries_are_local(self):
         with self.loaded() as memdb:
             for mark in ("\ufeff", "👩\u200d👧"):

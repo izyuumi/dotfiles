@@ -495,35 +495,39 @@ def prohibited(text):
     if stripped != text:
         joined = "\n".join(line.translate(SPACED) for line in stripped.split("\n"))
         hits.update(found_in(joined))
+        # Only restore boundaries touching ASCII. Joiners inside ordinary non-ASCII words
+        # already have non-ASCII neighbours in the joined copy.
+        cuts, pos = {}, 0
         for n, line in enumerate(text.split("\n"), 1):
-            if line == line.translate(FORMAT):
-                continue
-            # Restore only real boundaries. Separate nearby cuts so a split token stays joined.
-            clean = line.translate(FORMAT).translate(SPACED)
-            cuts, pos = set(), 0
             for char in line:
-                if ord(char) in FORMAT:
-                    cuts.add(pos)
-                else:
+                if ord(char) not in FORMAT:
                     pos += 1
-            # Check both ends together for fixed-length cards and AWS IDs.
-            for cut in cuts:
-                for size in (14, 15, 16, 17, 19, 20):
-                    if cut + size in cuts:
-                        for _, rule in found_in(clean[cut:cut + size]):
-                            hits.add((n, rule))
-            # Restore separated boundaries in batches without truncating words.
-            # shortcut: cuts 256 characters apart share a pass, extend for longer split credentials.
-            for offset in {cut % 256 for cut in cuts}:
-                parts, start = [], 0
-                for cut in range(offset, len(clean) + 1, 256):
-                    if cut in cuts:
-                        parts.append(clean[start:cut])
-                        start = cut
-                parts.append(clean[start:])
-                for _, rule in found_in(" ".join(parts)):
-                    hits.add((n, rule))
+                elif 0 < pos < len(joined) and (joined[pos - 1].isascii() or joined[pos].isascii()):
+                    cuts[pos] = n
+            pos += 1
+        for cut, n in cuts.items():
+            # Restore both ends of a fixed-length value surrounded by words.
+            for size in (14, 15, 16, 17, 19, 20, 44, 45, 46):
+                if cuts.get(cut + size) == n:
+                    for _, rule in found_in(joined[cut:cut + size]):
+                        hits.add((n, rule))
+            if cut + 8 in cuts and POSTCODE.fullmatch(joined[cut:cut + 8]) and near_street(joined, cut, cut + 8):
+                hits.add((n, "address"))
+        # Keep multiline context for labels. Batch distant cuts without truncating words.
+        # shortcut: cuts 256 characters apart share a pass, extend for longer split credentials.
+        for offset in {cut % 256 for cut in cuts}:
+            parts, start = [], 0
+            for cut in range(offset, len(joined), 256):
+                if cut in cuts:
+                    parts.append(joined[start:cut])
+                    start = cut
+            parts.append(joined[start:])
+            hits.update(found_in(" ".join(parts)))
     return sorted(hits)
+
+
+def near_street(text, start, end):
+    return STREET.search(text[max(0, start - 100):start]) or STREET.search(text[end:end + 100])
 
 
 def found_in(text):
@@ -532,8 +536,7 @@ def found_in(text):
     hits += [(m.start(), "card") for m in CARD.finditer(text) if luhn(re.sub(r"\D", "", m.group()))]
     hits += [(match.start(), "address") for match in ADDRESS.finditer(text)]
     for match in POSTCODE.finditer(text):
-        if STREET.search(text[max(0, match.start() - 100):match.start()]) \
-                or STREET.search(text[match.end():match.end() + 100]):
+        if near_street(text, match.start(), match.end()):
             hits.append((match.start(), "address"))
     if "\n" not in text:
         return {(1, name) for _, name in hits}
